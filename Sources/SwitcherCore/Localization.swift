@@ -198,6 +198,8 @@ public enum L10n {
             "warm_weekly_confirm_required": "Confirm to also start the 7-day window for this account.",
             "warm_unsupported_provider": "Warm-up is only supported for Codex accounts.",
             "warm_succeeded": "Warm-up request sent. Refreshing usage…",
+            "warm_in_progress": "Warming up…",
+            "warm_banner": "Warming up %@…",
         ],
         .simplifiedChinese: [
             "settings_general": "通用",
@@ -322,6 +324,8 @@ public enum L10n {
             "warm_weekly_confirm_required": "该账号 7 天窗口尚未启动，请确认后继续。",
             "warm_unsupported_provider": "目前仅支持对 Codex 账号执行热身。",
             "warm_succeeded": "热身请求已发送，正在刷新额度…",
+            "warm_in_progress": "热身中…",
+            "warm_banner": "正在热身 %@…",
         ],
         .italian: [
             "settings_general": "Generali",
@@ -446,6 +450,8 @@ public enum L10n {
             "warm_weekly_confirm_required": "Conferma per avviare anche la finestra settimanale.",
             "warm_unsupported_provider": "Funzione disponibile solo per gli account Codex.",
             "warm_succeeded": "Richiesta inviata. Aggiornamento quota…",
+            "warm_in_progress": "Avvio in corso…",
+            "warm_banner": "Avvio finestra per %@…",
         ],
     ]
 }

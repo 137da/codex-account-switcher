@@ -138,9 +138,12 @@ public sealed record AccountSnapshot(
     string? ActiveUsageWindow = null,
     Guid? ActiveAntigravityAccountID = null,
     bool AntigravityActiveIdentityConfirmed = true,
-    string? AddingProvider = null)
+    string? AddingProvider = null,
+    Guid[]? WarmingAccountIDs = null)
 {
     public static AccountSnapshot Empty { get; } = new([], null, new(), false, false, true, null, []);
+    public bool IsWarming(Guid accountID) => WarmingAccountIDs?.Contains(accountID) == true;
+    public bool HasWarmingAccounts => WarmingAccountIDs is { Length: > 0 };
     public bool IsActive(Profile profile) => profile.IsAntigravity
         ? profile.Id == ActiveAntigravityAccountID
         : profile.Id == ActiveAccountID;

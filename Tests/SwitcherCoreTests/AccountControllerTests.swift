@@ -42,6 +42,8 @@ struct AccountControllerTests {
         try await fixture.model.warmAccount(id: id, confirmWeeklyStart: false)
         await fixture.model.waitForWeeklyUsageRefresh()
         #expect(await fixture.client.warmUpCalls == 2)
+        #expect(fixture.model.warmingAccountIDs.isEmpty)
+        #expect(!fixture.model.isMutating)
     }
 
     @Test func movingAnAccountUpdatesTheListAndPersistsItsOrder() async throws {

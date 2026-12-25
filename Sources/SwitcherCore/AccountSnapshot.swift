@@ -22,6 +22,7 @@ public struct AccountSnapshot: Encodable, Sendable {
     public let isMutating: Bool
     public let isAddingAccount: Bool
     public let addingProvider: AccountProvider?
+    public let warmingAccountIDs: [UUID]
     public let activeIdentityConfirmed: Bool
     public let antigravityActiveIdentityConfirmed: Bool
     public let error: String?
@@ -54,6 +55,7 @@ extension AccountController {
             isMutating: isMutating,
             isAddingAccount: isAddingAccount,
             addingProvider: addingProvider,
+            warmingAccountIDs: Array(warmingAccountIDs).sorted { $0.uuidString < $1.uuidString },
             activeIdentityConfirmed: activeIdentityConfirmed,
             antigravityActiveIdentityConfirmed: antigravityActiveIdentityConfirmed,
             error: visibleError.map { $0.messageKey.map(text) ?? $0.message },

@@ -128,6 +128,21 @@ internal static class Program
                 "Warm confirmation must disable submission when the 5-hour window is already running.");
             window.Navigate("manage");
             window.UpdateLayout();
+            // 验证单个账号热身中不会锁住全局按钮，且仅提示对应账号
+            var originalState = client.State;
+            var warmingId = originalState.Accounts[0].Profile.Id;
+            client.State = originalState with { WarmingAccountIDs = [warmingId] };
+            window.Navigate("manage");
+            window.UpdateLayout();
+            Assert(All<TextBlock>(window).Any(text => text.Text.Contains("正在热身")),
+                "Warming an account must display a non-blocking banner.");
+            Assert(All<Button>(window).Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == "热身中…").IsEnabled == false,
+                "Only the warming account's warm button should show in-progress and be disabled.");
+            Assert(All<Button>(window).Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == client.State.Text("add_account")).IsEnabled,
+                "Global controls must stay enabled while warming an account.");
+            client.State = originalState;
+            window.Navigate("manage");
+            window.UpdateLayout();
             Assert(All<Border>(window).Count(row => row.ReadLocalValue(UIElement.AllowDropProperty) is true) == 2,
                 "Each account row must accept a drop, including the active account.");
             var noteAction = All<Button>(window).First(button => System.Windows.Automation.AutomationProperties.GetName(button) == "编辑账号备注");
@@ -604,7 +619,9 @@ internal static class Program
                 ["warm_body"] = "将使用该账号的隔离凭据通过官方 Codex CLI 发送一条极短的临时请求，用于提前启动 5 小时倒计时。不会切换当前 Desktop 账号，也不会写入历史会话。",
                 ["warm_weekly_warning"] = "注意：该账号的 7 天额度仍为 100%，继续热身会同时启动 7 天倒计时！",
                 ["warm_action"] = "开始热身",
-                ["warm_already_active"] = "该账号的 5 小时窗口已经在倒计时中，无需热身。"
+                ["warm_already_active"] = "该账号的 5 小时窗口已经在倒计时中，无需热身。",
+                ["warm_in_progress"] = "热身中…",
+                ["warm_banner"] = "正在热身 %@…"
             });
         }
         public Task SetLowUsageThresholdAsync(int? threshold)

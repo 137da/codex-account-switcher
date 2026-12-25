@@ -18,10 +18,7 @@ public sealed class MainWindow : Window
     private const string AccountDragFormat = "CodexAccountSwitcher.AccountID";
     private readonly IAccountClient client;
     private readonly NativeSettings native;
-    private readonly UpdateRestartHooks restartHooks;
     private readonly string dataPath;
-    private readonly string updatesRoot;
-    private readonly bool launchedInBackground;
     private readonly Func<DateTimeOffset> clock;
     private readonly DispatcherTimer stalenessTimer;
     private readonly List<ComboBox> activeComboBoxes = [];
@@ -51,13 +48,13 @@ public sealed class MainWindow : Window
     {
         this.client = client;
         this.native = native ?? new NativeSettings();
-        this.restartHooks = restartHooks ?? new UpdateRestartHooks(() => false, () => { }, () => Task.CompletedTask);
         this.dataPath = !string.IsNullOrWhiteSpace(dataPath)
             ? dataPath
             : Environment.GetEnvironmentVariable("CODEX_SWITCHER_DATA_HOME")
                 ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Codex Account Switcher");
-        this.updatesRoot = updatesRoot ?? System.IO.Path.Combine(this.dataPath, "updates");
-        this.launchedInBackground = launchedInBackground;
+        _ = restartHooks;
+        _ = updatesRoot;
+        _ = launchedInBackground;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         stalenessTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         stalenessTimer.Tick += (_, _) => RefreshIfVisible();
@@ -157,13 +154,6 @@ public sealed class MainWindow : Window
             var settings = Button("", () => Navigate("settings"), "\uE713");
             settings.Margin = new Thickness(8, 0, 0, 0); settings.ToolTip = T("settings");
             AutomationProperties.SetName(settings, T("settings"));
-            if (native.AvailableUpdate != null) {
-                var glyph = (UIElement)settings.Content; settings.Content = null;
-                var indicator = new Grid(); indicator.Children.Add(glyph);
-                indicator.Children.Add(new System.Windows.Shapes.Ellipse { Width = 5, Height = 5, Fill = B("Accent"),
-                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3, -4, 0) });
-                settings.Content = indicator;
-            }
             commands.Children.Add(settings);
             var heading = Pair(Text(T("accounts"), 20, bold: true), commands);
             heading.Margin = new Thickness(20, 16, 20, 16); body.Children.Add(heading);
@@ -181,7 +171,21 @@ public sealed class MainWindow : Window
         else if (page == "warm") WarmConfirmation(body);
         else if (page == "settings") Settings(body);
         else if (page == "note" && target is { } edited) EditNote(body, edited.Profile);
-        else Accounts(body, page == "manage");
+        else {
+            if (State.HasWarmingAccounts) {
+                var names = string.Join(", ", State.Accounts
+                    .Where(a => State.IsWarming(a.Profile.Id))
+                    .Select(a => a.DisplayTitle));
+                if (names.Length > 0) {
+                    var banner = Text(T("warm_banner").Replace("%@", names), 11.5);
+                    banner.Foreground = B("Accent");
+                    banner.TextWrapping = TextWrapping.Wrap;
+                    banner.Margin = new Thickness(20, 0, 20, 8);
+                    body.Children.Add(banner);
+                }
+            }
+            Accounts(body, page == "manage");
+        }
         var viewer = new ScrollViewer {
             Content = body,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -366,10 +370,13 @@ public sealed class MainWindow : Window
             edit.Margin = new Thickness(0, 0, 6, 0);
             var rowActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (!row.Profile.IsAntigravity && !row.WorkspaceReverted) {
-                var warm = Button("", () => { warmReturnPage = "manage"; target = row; page = "warm"; Render(); }, "\uE945");
-                warm.IsEnabled &= !State.IsAddingAccount;
-                warm.ToolTip = T("warm_account");
-                AutomationProperties.SetName(warm, T("warm_account"));
+                var isWarming = State.IsWarming(row.Profile.Id);
+                var warm = isWarming
+                    ? Button(T("warm_in_progress"), () => { })
+                    : Button("", () => { warmReturnPage = "manage"; target = row; page = "warm"; Render(); }, "\uE945");
+                warm.IsEnabled &= !State.IsAddingAccount && !isWarming;
+                warm.ToolTip = T(isWarming ? "warm_in_progress" : "warm_account");
+                AutomationProperties.SetName(warm, T(isWarming ? "warm_in_progress" : "warm_account"));
                 warm.Margin = new Thickness(0, 0, 6, 0);
                 rowActions.Children.Add(warm);
             }
@@ -417,13 +424,14 @@ public sealed class MainWindow : Window
             AutomationProperties.SetName(button, title);
             button.Click += (_, _) => { if (!active) { target = row; page = "switch"; Render(); } };
             if (!row.Profile.IsAntigravity && !row.WorkspaceReverted) {
+                var isWarming = State.IsWarming(row.Profile.Id);
                 var menu = new ContextMenu();
                 if (!active) {
-                    var switchItem = new MenuItem { Header = T("switch") };
+                    var switchItem = new MenuItem { Header = T("switch"), IsEnabled = !State.HasWarmingAccounts };
                     switchItem.Click += (_, _) => { target = row; page = "switch"; Render(); };
                     menu.Items.Add(switchItem);
                 }
-                var warmItem = new MenuItem { Header = T("warm_account") };
+                var warmItem = new MenuItem { Header = T(isWarming ? "warm_in_progress" : "warm_account"), IsEnabled = !isWarming };
                 warmItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "warm"; Render(); };
                 menu.Items.Add(warmItem);
                 button.ContextMenu = menu;
@@ -551,12 +559,13 @@ public sealed class MainWindow : Window
             content.Children.Add(address);
         }
         var fiveHourAlreadyRunning = target.Usage?.FiveHourRemainingPercent is int fh && fh < 100;
+        var isWarming = State.IsWarming(target.Profile.Id);
         var weeklyNotStarted = target.Usage?.RemainingPercent >= 100;
-        var info = Text(T(fiveHourAlreadyRunning ? "warm_already_active" : "warm_body"), 13, muted: true);
+        var info = Text(T(isWarming ? "warm_in_progress" : fiveHourAlreadyRunning ? "warm_already_active" : "warm_body"), 13, muted: true);
         info.TextWrapping = TextWrapping.Wrap;
         info.Margin = new Thickness(0, 0, 0, 12);
         content.Children.Add(info);
-        if (!fiveHourAlreadyRunning && weeklyNotStarted) {
+        if (!isWarming && !fiveHourAlreadyRunning && weeklyNotStarted) {
             var warning = Text(T("warm_weekly_warning"), 12);
             warning.Foreground = B("Warning");
             warning.TextWrapping = TextWrapping.Wrap;
@@ -567,14 +576,14 @@ public sealed class MainWindow : Window
         buttons.Children.Add(Button(T("cancel"), () => Navigate(warmReturnPage)));
         var id = target.Profile.Id;
         var returnPage = warmReturnPage;
-        var confirm = Button(T("warm_action"), () => {
+        var confirm = Button(T(isWarming ? "warm_in_progress" : "warm_action"), () => {
             Navigate(returnPage);
             _ = Run("warm", id, value: weeklyNotStarted);
         });
-        confirm.IsEnabled &= !fiveHourAlreadyRunning;
+        confirm.IsEnabled &= !fiveHourAlreadyRunning && !isWarming;
         confirm.Margin = new Thickness(8, 0, 0, 0);
         confirm.BorderBrush = B("Accent");
-        confirm.IsDefault = !fiveHourAlreadyRunning;
+        confirm.IsDefault = !fiveHourAlreadyRunning && !isWarming;
         buttons.Children.Add(confirm);
         content.Children.Add(buttons);
         body.Children.Add(content);
@@ -652,31 +661,10 @@ public sealed class MainWindow : Window
         var reminderRow = Pair(Text(T("low_usage_reminder")), lowUsage);
         reminderRow.Height = 48;
         settings.Children.Add(reminderRow);
-        var heading = Text(T("settings_updates"), 14, bold: true); heading.Margin = new Thickness(0, 20, 0, 0); settings.Children.Add(heading);
-        Toggle(T("automatically_check_updates"), native.AutomaticallyCheckUpdates, value => native.AutomaticallyCheckUpdates = value);
-        string hintText;
-        Button check;
-        if (native.IsInstalling) {
-            hintText = native.DownloadPercent is { } pct
-                ? T("update_downloading").Replace("%@", pct.ToString(CultureInfo.InvariantCulture))
-                : T("update_installing");
-            check = Button(T("cancel"), () => native.CancelUpdate());
-            check.IsEnabled = native.CanCancelInstall;
-        } else if (native.AvailableUpdate is { } available) {
-            hintText = native.UpdateError != null
-                ? T(native.UpdateError)
-                : T("update_available").Replace("%@", available.Version.ToString(3));
-            check = Button(T("update_action"), async () => await native.InstallUpdateAsync(
-                restartHooks,
-                launchedInBackground,
-                updatesRoot));
-            check.IsEnabled = !IsBusy && !State.IsAddingAccount;
-        } else {
-            hintText = T(native.UpdateError ?? "update_check_hint");
-            check = Button(T("check_for_updates"), async () => await native.CheckUpdatesAsync());
-            check.IsEnabled = !native.IsChecking && !IsBusy;
-        }
-        var hint = Text(hintText, 10.5, muted: true); hint.Margin = new Thickness(0, 0, 0, 12); hint.TextWrapping = TextWrapping.Wrap; settings.Children.Add(hint); settings.Children.Add(Rule());
-        var version = Pair(Text(T("current_version").Replace("%@", native.Version), 12), check); version.Margin = new Thickness(0, 12, 0, 0); settings.Children.Add(version); body.Children.Add(settings);
+        var version = Text(T("current_version").Replace("%@", native.Version), 12, muted: true);
+        version.Margin = new Thickness(0, 16, 0, 0);
+        settings.Children.Add(Rule());
+        settings.Children.Add(version);
+        body.Children.Add(settings);
     }
 }

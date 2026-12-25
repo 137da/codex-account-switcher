@@ -55,6 +55,10 @@ open class AccountController {
         willSet { if newValue != isAddingAccount { prepareForMutation() } }
         didSet { if isAddingAccount != oldValue { finishMutation() } }
     }
+    public private(set) var warmingAccountIDs: Set<UUID> = [] {
+        willSet { if newValue != warmingAccountIDs { prepareForMutation() } }
+        didSet { if warmingAccountIDs != oldValue { finishMutation() } }
+    }
     public var visibleError: OperationError? {
         willSet { if newValue != visibleError { prepareForMutation() } }
         didSet { if visibleError != oldValue { finishMutation() } }
@@ -261,7 +265,7 @@ open class AccountController {
     }
 
     public func refreshWeeklyUsage() {
-        guard !isMutating, usageRefreshTask == nil else { return }
+        guard !isMutating, usageRefreshTask == nil, warmingAccountIDs.isEmpty else { return }
         hasPendingResetCheck = false
         let teardown = usageTeardownTask
         usageRefreshTask = Task { [weak self] in
@@ -658,7 +662,7 @@ open class AccountController {
     }
 
     public func switchAccount(to id: UUID) async {
-        guard !isMutating, !isAddingAccount else { return }
+        guard !isMutating, !isAddingAccount, warmingAccountIDs.isEmpty else { return }
         isMutating = true
         defer { isMutating = false; refreshWeeklyUsage() }
         let targetProvider = accounts.first(where: { $0.id == id })?.provider ?? .codex
@@ -787,7 +791,7 @@ open class AccountController {
     }
 
     public func registerCurrentAccount() async {
-        guard !isMutating, !isAddingAccount else { return }
+        guard !isMutating, !isAddingAccount, warmingAccountIDs.isEmpty else { return }
         isMutating = true
         defer { isMutating = false; refreshWeeklyUsage() }
         do {
@@ -806,7 +810,7 @@ open class AccountController {
     }
 
     public func removeAccount(id: UUID) async {
-        guard !isMutating, !isAddingAccount else { return }
+        guard !isMutating, !isAddingAccount, warmingAccountIDs.isEmpty else { return }
         isMutating = true
         defer { isMutating = false; refreshWeeklyUsage() }
         do {
@@ -1065,13 +1069,21 @@ open class AccountController {
 
     /// Sends one lightweight ephemeral turn to start the 5-hour quota window for a saved Codex account.
     public func warmAccount(id: UUID, confirmWeeklyStart: Bool = false) async throws {
-        guard !isMutating, !isAddingAccount else { throw AccountStoreError.accountOperationInProgress }
+        guard !isMutating, !isAddingAccount, !warmingAccountIDs.contains(id) else {
+            throw AccountStoreError.accountOperationInProgress
+        }
         guard let account = accounts.first(where: { $0.id == id }) else { throw AccountStoreError.profileNotFound }
         guard account.provider == .codex else { throw WarmUpError(message: text("warm_unsupported_provider")) }
         guard !revertedWorkspaceAccountIDs.contains(id) else { throw AccountStoreError.workspaceRevertedProfile }
 
-        isMutating = true
-        defer { isMutating = false; refreshWeeklyUsage() }
+        // 使用独立集合跟踪热身中账号，避免锁住 isMutating 导致整个窗口按钮变灰
+        warmingAccountIDs.insert(id)
+        defer {
+            warmingAccountIDs.remove(id)
+            if warmingAccountIDs.isEmpty {
+                refreshWeeklyUsage()
+            }
+        }
         try await cancelUsageRefresh()
         try await syncActiveCodexIdentity()
 
