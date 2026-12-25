@@ -256,7 +256,7 @@ public partial class App : Application
     {
         if (e.Mode != PowerModes.Resume || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(new Action(() => {
-            if (!exiting && client.State.Settings.UsageRefreshIntervalMinutes > 0) window?.RefreshUsage();
+            if (!exiting && client?.State.Settings.UsageRefreshIntervalMinutes > 0) window?.RefreshUsage();
         }));
     }
     private static bool IsDark() {
