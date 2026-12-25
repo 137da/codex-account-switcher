@@ -1360,6 +1360,7 @@ public protocol AccountClient: CodexIdentityReading {
     func stopUsageSession(profileHome: URL) async throws
     func forgetUsageSession(profileHome: URL) async throws
     func consumeResetCredit(profileHome: URL, creditID: String, idempotencyKey: String) async throws -> ResetCreditOutcome
+    func warmUp(profileHome: URL, prompt: String) async throws
     func refreshIdentity(profileHome: URL) async throws -> AccountIdentity
     func login(profileHome: URL) async throws -> AccountIdentity
 }
@@ -1371,6 +1372,9 @@ extension AccountClient {
     public func stopUsageSessions() async throws {}
     public func stopUsageSession(profileHome: URL) async throws { try await stopUsageSessions() }
     public func forgetUsageSession(profileHome: URL) async throws { try await stopUsageSession(profileHome: profileHome) }
+    public func warmUp(profileHome: URL, prompt: String) async throws {
+        throw CodexClientError.processLaunchFailed("Warm-up is not supported by this client.")
+    }
 
     public func refreshIdentity(profileHome: URL) async throws -> AccountIdentity {
         throw CodexClientError.identityUnavailable
@@ -1506,6 +1510,92 @@ public struct CodexClient: AccountClient {
             }
         }
         return try parseIdentity(result, profileHome: profileHome)
+    }
+
+    public static let warmUpPrompts: [String] = [
+        "Reply with ok only.",
+        "Respond with ready only.",
+        "Say pong only.",
+        "Reply with ack only.",
+    ]
+
+    /// Runs a single minimal ephemeral Codex CLI turn using the isolated profile credentials.
+    public func warmUp(profileHome: URL, prompt: String) async throws {
+        let worker = await usageSessions.worker(for: profileHome)
+        let locator = locator
+        let launchCache = launchCache
+        let baseEnvironment = baseEnvironment
+        let timeout = max(requestTimeout, .seconds(60))
+        try await worker.withStoppedSession {
+            let launch = try await launchCache.resolve(
+                using: locator,
+                environment: baseEnvironment,
+                requireDirectExecutable: false,
+                profileOnly: true
+            )
+            let process = Process()
+            let outputPipe = Pipe()
+            let errorPipe = Pipe()
+            process.executableURL = launch.executable
+            process.arguments = [
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--sandbox", "read-only",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "-c", "cli_auth_credentials_store=\"file\"",
+                prompt,
+            ]
+            var environment = launch.environment
+            environment["CODEX_HOME"] = profileHome.path
+            process.environment = environment
+            process.currentDirectoryURL = profileHome
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = outputPipe
+            process.standardError = errorPipe
+
+            let stdoutDrain = PipeDrain(handle: outputPipe.fileHandleForReading, tailLimit: 4_096)
+            let stderrDrain = PipeDrain(handle: errorPipe.fileHandleForReading, tailLimit: 4_096)
+            let exitSignal = ProcessExitSignal()
+            process.terminationHandler = { _ in exitSignal.signal() }
+            do {
+                try process.run()
+            } catch {
+                stdoutDrain.finish()
+                stderrDrain.finish()
+                throw CodexClientError.processLaunchFailed(error.localizedDescription)
+            }
+
+            let exited = await withTaskCancellationHandler {
+                await exitSignal.wait(timeout: timeout)
+            } onCancel: {
+                if process.isRunning { process.terminate() }
+            }
+            if !exited {
+                if process.isRunning { process.terminate() }
+                _ = await exitSignal.wait(timeout: .seconds(2))
+                #if canImport(Darwin) || canImport(Glibc)
+                if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                #endif
+                stdoutDrain.finish()
+                stderrDrain.finish()
+                if Task.isCancelled { throw CancellationError() }
+                throw CodexClientError.timeout
+            }
+            stdoutDrain.finish()
+            stderrDrain.finish()
+            if Task.isCancelled { throw CancellationError() }
+            guard process.terminationStatus == 0 else {
+                let errText = await stderrDrain.trimmedUTF8()
+                let outText = await stdoutDrain.trimmedUTF8()
+                let details = !errText.isEmpty ? errText : outText
+                if !details.isEmpty {
+                    throw CodexClientError.connectionClosedWithDetails(details)
+                }
+                throw CodexClientError.processLaunchFailed("Warm-up exited with status \(process.terminationStatus).")
+            }
+        }
     }
 
     public func consumeResetCredit(profileHome: URL, creditID: String, idempotencyKey: String) async throws -> ResetCreditOutcome {

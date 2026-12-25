@@ -1063,6 +1063,45 @@ open class AccountController {
         visibleError = nil
     }
 
+    /// Sends one lightweight ephemeral turn to start the 5-hour quota window for a saved Codex account.
+    public func warmAccount(id: UUID, confirmWeeklyStart: Bool = false) async throws {
+        guard !isMutating, !isAddingAccount else { throw AccountStoreError.accountOperationInProgress }
+        guard let account = accounts.first(where: { $0.id == id }) else { throw AccountStoreError.profileNotFound }
+        guard account.provider == .codex else { throw WarmUpError(message: text("warm_unsupported_provider")) }
+        guard !revertedWorkspaceAccountIDs.contains(id) else { throw AccountStoreError.workspaceRevertedProfile }
+
+        isMutating = true
+        defer { isMutating = false; refreshWeeklyUsage() }
+        try await cancelUsageRefresh()
+        try await syncActiveCodexIdentity()
+
+        guard let target = accounts.first(where: { $0.id == id }) else { throw AccountStoreError.profileNotFound }
+        guard !revertedWorkspaceAccountIDs.contains(id) else { throw AccountStoreError.workspaceRevertedProfile }
+
+        let home = await store.profileHome(id: id)
+        // 先读取实时额度判断窗口状态，避免重复热身或误启动 7 天窗口
+        let currentUsage = try await codex.readWeeklyUsage(profileHome: home, expectedAccountID: target.accountID)
+        usageStates[id] = .loaded(currentUsage)
+
+        if let fiveHour = currentUsage.fiveHourRemainingPercent, fiveHour < 100 {
+            throw WarmUpError(message: text("warm_already_active"))
+        }
+        if currentUsage.remainingPercent >= 100 && !confirmWeeklyStart {
+            throw WarmUpError(message: text("warm_weekly_confirm_required"))
+        }
+
+        let prompt = CodexClient.warmUpPrompts.randomElement() ?? "Reply with ok only."
+        do {
+            try await codex.warmUp(profileHome: home, prompt: prompt)
+        } catch {
+            await shareRenewedRefreshTokens()
+            throw error
+        }
+        // 热身可能轮换 refresh token，立即同步给共享登录的副本（含当前激活 auth.json）
+        await shareRenewedRefreshTokens()
+        visibleError = nil
+    }
+
     private func cancelUsageRefresh() async throws {
         usageRefreshTask?.cancel()
         await cancelLiveSubscriptionRefresh()
@@ -1166,6 +1205,11 @@ open class AccountController {
 }
 
 private struct AutoResetError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private struct WarmUpError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }

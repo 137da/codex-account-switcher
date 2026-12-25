@@ -27,6 +27,7 @@ public sealed class MainWindow : Window
     private readonly List<ComboBox> activeComboBoxes = [];
     private ScrollViewer? scrollViewer;
     private string page = "accounts";
+    private string warmReturnPage = "accounts";
     private AccountRow? target;
     private string? localError;
     private bool closingForExit;
@@ -78,7 +79,7 @@ public sealed class MainWindow : Window
                 stalenessTimer.Stop();
             }
         };
-        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !IsBusy && page != "accounts") { Navigate(page is "remove" or "note" ? "manage" : "accounts"); e.Handled = true; } };
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !IsBusy && page != "accounts") { Navigate(page is "remove" or "note" ? "manage" : page == "warm" ? warmReturnPage : "accounts"); e.Handled = true; } };
         Closing += (_, e) => {
             if (closingForExit) return;
             e.Cancel = true;
@@ -168,15 +169,16 @@ public sealed class MainWindow : Window
             heading.Margin = new Thickness(20, 16, 20, 16); body.Children.Add(heading);
         } else {
             var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(20, 16, 20, 16) };
-            header.Children.Add(Button("", () => Navigate(page is "remove" or "note" ? "manage" : "accounts"), "\uE72B"));
+            header.Children.Add(Button("", () => Navigate(page is "remove" or "note" ? "manage" : page == "warm" ? warmReturnPage : "accounts"), "\uE72B"));
             AutomationProperties.SetName(header.Children[0], T("back"));
-            var title = target != null && page is "switch" or "remove"
+            var title = target != null && page is "switch" or "remove" or "warm"
                 ? T(page + "_title").Replace("%@", target.Profile.ConfirmationTitle)
                 : T(page switch { "settings" => "settings", "note" => "edit_account_note", _ => "accounts" });
             var heading = Text(title, 20, bold: true); heading.Margin = new Thickness(12, 0, 0, 0); header.Children.Add(heading);
             body.Children.Add(header);
         }
         if (page is "switch" or "remove") Confirmation(body);
+        else if (page == "warm") WarmConfirmation(body);
         else if (page == "settings") Settings(body);
         else if (page == "note" && target is { } edited) EditNote(body, edited.Profile);
         else Accounts(body, page == "manage");
@@ -363,6 +365,14 @@ public sealed class MainWindow : Window
             AutomationProperties.SetName(edit, T("edit_account_note"));
             edit.Margin = new Thickness(0, 0, 6, 0);
             var rowActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (!row.Profile.IsAntigravity && !row.WorkspaceReverted) {
+                var warm = Button("", () => { warmReturnPage = "manage"; target = row; page = "warm"; Render(); }, "\uE945");
+                warm.IsEnabled &= !State.IsAddingAccount;
+                warm.ToolTip = T("warm_account");
+                AutomationProperties.SetName(warm, T("warm_account"));
+                warm.Margin = new Thickness(0, 0, 6, 0);
+                rowActions.Children.Add(warm);
+            }
             rowActions.Children.Add(edit);
             rowActions.Children.Add(action);
             Grid.SetColumn(rowActions, 2);
@@ -406,6 +416,18 @@ public sealed class MainWindow : Window
             var button = new Button { Content = grid, Style = (Style)FindResource("AccountRow"), Background = active ? B("Selected") : Brushes.Transparent, IsEnabled = !IsBusy };
             AutomationProperties.SetName(button, title);
             button.Click += (_, _) => { if (!active) { target = row; page = "switch"; Render(); } };
+            if (!row.Profile.IsAntigravity && !row.WorkspaceReverted) {
+                var menu = new ContextMenu();
+                if (!active) {
+                    var switchItem = new MenuItem { Header = T("switch") };
+                    switchItem.Click += (_, _) => { target = row; page = "switch"; Render(); };
+                    menu.Items.Add(switchItem);
+                }
+                var warmItem = new MenuItem { Header = T("warm_account") };
+                warmItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "warm"; Render(); };
+                menu.Items.Add(warmItem);
+                button.ContextMenu = menu;
+            }
             var selection = new Border { Width = 3, Height = 24, Background = active ? B("Accent") : Brushes.Transparent,
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
             var rowContainer = new Grid(); rowContainer.Children.Add(button); rowContainer.Children.Add(selection);
@@ -517,6 +539,45 @@ public sealed class MainWindow : Window
             : (showLeftSuffix ? percent + T("left") : percent + "%");
         var remaining = Text(remainingText, showLeftSuffix && reset == null ? 10.5 : 9.5, muted: true);
         Grid.SetColumn(remaining, 2); grid.Children.Add(remaining); return grid;
+    }
+    private void WarmConfirmation(StackPanel body)
+    {
+        if (target == null) return;
+        var content = new StackPanel { Margin = new Thickness(20, 0, 20, 20) };
+        if (target.Profile.LabeledEmail is { } email) {
+            var address = Text(email, 12, muted: true);
+            address.ToolTip = email;
+            address.Margin = new Thickness(0, 0, 0, 8);
+            content.Children.Add(address);
+        }
+        var fiveHourAlreadyRunning = target.Usage?.FiveHourRemainingPercent is int fh && fh < 100;
+        var weeklyNotStarted = target.Usage?.RemainingPercent >= 100;
+        var info = Text(T(fiveHourAlreadyRunning ? "warm_already_active" : "warm_body"), 13, muted: true);
+        info.TextWrapping = TextWrapping.Wrap;
+        info.Margin = new Thickness(0, 0, 0, 12);
+        content.Children.Add(info);
+        if (!fiveHourAlreadyRunning && weeklyNotStarted) {
+            var warning = Text(T("warm_weekly_warning"), 12);
+            warning.Foreground = B("Warning");
+            warning.TextWrapping = TextWrapping.Wrap;
+            warning.Margin = new Thickness(0, 0, 0, 12);
+            content.Children.Add(warning);
+        }
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(Button(T("cancel"), () => Navigate(warmReturnPage)));
+        var id = target.Profile.Id;
+        var returnPage = warmReturnPage;
+        var confirm = Button(T("warm_action"), () => {
+            Navigate(returnPage);
+            _ = Run("warm", id, value: weeklyNotStarted);
+        });
+        confirm.IsEnabled &= !fiveHourAlreadyRunning;
+        confirm.Margin = new Thickness(8, 0, 0, 0);
+        confirm.BorderBrush = B("Accent");
+        confirm.IsDefault = !fiveHourAlreadyRunning;
+        buttons.Children.Add(confirm);
+        content.Children.Add(buttons);
+        body.Children.Add(content);
     }
     private void Confirmation(StackPanel body)
     {

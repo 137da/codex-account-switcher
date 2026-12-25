@@ -120,6 +120,14 @@ internal static class Program
             var handles = All<TextBlock>(window).Where(text => System.Windows.Automation.AutomationProperties.GetName(text) == dragLabel).ToArray();
             Assert(handles.Length == 2 && handles.All(handle => handle.ToolTip as string == dragLabel),
                 "Each saved account must have a named drag handle.");
+            var warmButton = All<Button>(window).First(button => System.Windows.Automation.AutomationProperties.GetName(button) == "热身");
+            warmButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            window.UpdateLayout();
+            Assert(window.CurrentPage == "warm", "Clicking warm must open the warm confirmation page.");
+            Assert(All<Button>(window).Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == "开始热身").IsEnabled == false,
+                "Warm confirmation must disable submission when the 5-hour window is already running.");
+            window.Navigate("manage");
+            window.UpdateLayout();
             Assert(All<Border>(window).Count(row => row.ReadLocalValue(UIElement.AllowDropProperty) is true) == 2,
                 "Each account row must accept a drop, including the active account.");
             var noteAction = All<Button>(window).First(button => System.Windows.Automation.AutomationProperties.GetName(button) == "编辑账号备注");
@@ -591,7 +599,12 @@ internal static class Program
                 ["provider_codex"] = "Codex", ["provider_antigravity"] = "Antigravity",
                 ["add_antigravity_account"] = "添加 Antigravity 账号", ["cancel_add_antigravity_account"] = "取消添加 Antigravity 账号",
                 ["antigravity_sign_in_hint"] = "将打开浏览器进行 Antigravity 登录。",
-                ["switch_antigravity_body_windows"] = "将更新 Windows 凭据管理器中的 Antigravity CLI 凭据，不影响 Codex Desktop。现有 CLI 会话保持运行，新 CLI 会话将使用所选账号。"
+                ["switch_antigravity_body_windows"] = "将更新 Windows 凭据管理器中的 Antigravity CLI 凭据，不影响 Codex Desktop。现有 CLI 会话保持运行，新 CLI 会话将使用所选账号。",
+                ["warm_account"] = "热身", ["warm_title"] = "热身 %@？",
+                ["warm_body"] = "将使用该账号的隔离凭据通过官方 Codex CLI 发送一条极短的临时请求，用于提前启动 5 小时倒计时。不会切换当前 Desktop 账号，也不会写入历史会话。",
+                ["warm_weekly_warning"] = "注意：该账号的 7 天额度仍为 100%，继续热身会同时启动 7 天倒计时！",
+                ["warm_action"] = "开始热身",
+                ["warm_already_active"] = "该账号的 5 小时窗口已经在倒计时中，无需热身。"
             });
         }
         public Task SetLowUsageThresholdAsync(int? threshold)

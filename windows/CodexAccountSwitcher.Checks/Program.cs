@@ -12,6 +12,11 @@ CheckSupport.Require(CoreClient.IsSafeSignInURL(new Uri("http://127.0.0.1:1455/c
 CheckSupport.Require(CoreClient.IsSafeSignInURL(new Uri("http://[::1]:1455/callback")), "Loopback IPv6 HTTP callback must be accepted.");
 CheckSupport.Require(!CoreClient.IsSafeSignInURL(new Uri("http://example.com/login")), "Remote plain-HTTP sign-in must be rejected.");
 CheckSupport.Require(!CoreClient.IsSafeSignInURL(new Uri("file:///C:/Windows/System32/cmd.exe")), "File URI sign-in must be rejected.");
+CheckSupport.Require(CoreClient.ResolveProxyUrl("127.0.0.1:7897", "https") == "http://127.0.0.1:7897", "Plain host:port system proxy must normalize to HTTP URL.");
+CheckSupport.Require(CoreClient.ResolveProxyUrl("http=127.0.0.1:7890;https=127.0.0.1:7897", "https") == "http://127.0.0.1:7897", "Per-scheme proxy must pick matching scheme.");
+CheckSupport.Require(CoreClient.ResolveProxyUrl("http=127.0.0.1:7890", "https") == "http://127.0.0.1:7890", "Missing https entry must fall back to http proxy.");
+CheckSupport.Require(CoreClient.ResolveProxyUrl("socks5://127.0.0.1:1080", "https") == "socks5://127.0.0.1:1080", "Explicit proxy scheme must be preserved.");
+CheckSupport.Require(CoreClient.ResolveProxyUrl("", "https") == null, "Empty proxy server must yield null.");
 
 if (args.FirstOrDefault() == "desktop-close") {
     var fixture = args.ElementAtOrDefault(1);

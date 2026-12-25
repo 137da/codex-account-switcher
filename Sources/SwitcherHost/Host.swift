@@ -167,6 +167,9 @@ final class Host {
         case "switch":
             guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
             await model.switchAccount(to: id)
+        case "warm":
+            guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
+            try await model.warmAccount(id: id, confirmWeeklyStart: request.value ?? false)
         case "remove":
             guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
             await model.removeAccount(id: id)

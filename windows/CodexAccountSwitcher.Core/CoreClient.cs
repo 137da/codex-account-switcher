@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32;
 
 namespace CodexAccountSwitcher.Core;
 
@@ -51,6 +52,7 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
         start.Environment["CODEX_SWITCHER_DATA_HOME"] = dataPath;
         if (activeHome != null) start.Environment["CODEX_HOME"] = activeHome;
         if (antigravityHome != null) start.Environment["ANTIGRAVITY_HOME"] = antigravityHome;
+        ApplyWindowsSystemProxyIfUnset(start.Environment);
         start.Environment["PATH"] = Path.GetDirectoryName(hostPath) + ";" + Environment.GetEnvironmentVariable("PATH");
         process = Process.Start(start) ?? throw new IOException("The shared account core could not start.");
         stderr = Task.Run(async () => {
@@ -163,6 +165,69 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
     internal static bool IsSafeSignInURL(Uri url) =>
         url.IsAbsoluteUri && !string.IsNullOrEmpty(url.Host) &&
         (url.Scheme == Uri.UriSchemeHttps || (url.Scheme == Uri.UriSchemeHttp && url.IsLoopback));
+
+    /// Parses Windows Internet Settings ProxyServer into an HTTP/HTTPS proxy URL for SwitcherHost.
+    internal static string? ResolveProxyUrl(string? rawProxyServer, string scheme)
+    {
+        if (string.IsNullOrWhiteSpace(rawProxyServer)) return null;
+        string? selected = null;
+        var trimmed = rawProxyServer.Trim();
+        if (trimmed.Contains('=')) {
+            string? fallback = null;
+            foreach (var part in trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+                var idx = part.IndexOf('=');
+                if (idx <= 0 || idx >= part.Length - 1) continue;
+                var key = part[..idx].Trim();
+                var value = part[(idx + 1)..].Trim();
+                if (string.Equals(key, scheme, StringComparison.OrdinalIgnoreCase)) {
+                    selected = value;
+                    break;
+                }
+                if (fallback == null && (string.Equals(key, "http", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "https", StringComparison.OrdinalIgnoreCase))) {
+                    fallback = value;
+                }
+            }
+            selected ??= fallback;
+        } else {
+            selected = trimmed;
+        }
+        if (string.IsNullOrWhiteSpace(selected)) return null;
+        if (!selected.Contains("://", StringComparison.Ordinal))
+            selected = "http://" + selected;
+        return Uri.TryCreate(selected, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Host)
+            ? uri.AbsoluteUri.TrimEnd('/')
+            : null;
+    }
+
+    private static void ApplyWindowsSystemProxyIfUnset(IDictionary<string, string?> environment)
+    {
+        bool HasEnv(string name) =>
+            environment.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value);
+        // Respect explicit process/user proxy environment variables when already configured.
+        if (HasEnv("HTTP_PROXY") || HasEnv("HTTPS_PROXY") || HasEnv("http_proxy") || HasEnv("https_proxy"))
+            return;
+        try {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+            if (key?.GetValue("ProxyEnable") is not int enabled || enabled == 0) return;
+            var server = key.GetValue("ProxyServer") as string;
+            var httpProxy = ResolveProxyUrl(server, "http");
+            var httpsProxy = ResolveProxyUrl(server, "https") ?? httpProxy;
+            if (httpProxy != null) {
+                environment["HTTP_PROXY"] = httpProxy;
+                environment["http_proxy"] = httpProxy;
+            }
+            if (httpsProxy != null) {
+                environment["HTTPS_PROXY"] = httpsProxy;
+                environment["https_proxy"] = httpsProxy;
+            }
+            if ((httpProxy != null || httpsProxy != null) && !HasEnv("NO_PROXY") && !HasEnv("no_proxy")) {
+                const string bypass = "localhost,127.0.0.1,::1";
+                environment["NO_PROXY"] = bypass;
+                environment["no_proxy"] = bypass;
+            }
+        } catch { }
+    }
 
     public async ValueTask DisposeAsync()
     {

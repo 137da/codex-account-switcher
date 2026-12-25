@@ -4,6 +4,46 @@ import Testing
 
 @MainActor
 struct AccountControllerTests {
+    @Test func warmAccountSkipsActiveWindowGuardsWeeklyAndSendsOnceWhenReady() async throws {
+        let fixture = try ControllerFixture()
+        defer { fixture.clean() }
+        try fixture.writeActiveCredential()
+        await fixture.model.start()
+        let id = try #require(fixture.model.activeAccountID)
+
+        // 5h 窗口已在倒计时（18%）：应拦截并提示无需热身
+        await fixture.client.setQuota(weekly: 60, fiveHour: 18)
+        do {
+            try await fixture.model.warmAccount(id: id)
+            Issue.record("Expected warmAccount to skip when 5h window is already active.")
+        } catch {
+            #expect(error.localizedDescription == fixture.model.text("warm_already_active"))
+        }
+        #expect(await fixture.client.warmUpCalls == 0)
+
+        // 7d 也为 100% 且未确认：应拦截并要求二次确认
+        await fixture.model.waitForWeeklyUsageRefresh()
+        await fixture.client.setQuota(weekly: 100, fiveHour: 100)
+        do {
+            try await fixture.model.warmAccount(id: id, confirmWeeklyStart: false)
+            Issue.record("Expected warmAccount to require confirmation when weekly window is at 100%.")
+        } catch {
+            #expect(error.localizedDescription == fixture.model.text("warm_weekly_confirm_required"))
+        }
+        #expect(await fixture.client.warmUpCalls == 0)
+
+        // 7d 为 100% 但用户已确认：正常执行一次热身
+        try await fixture.model.warmAccount(id: id, confirmWeeklyStart: true)
+        await fixture.model.waitForWeeklyUsageRefresh()
+        #expect(await fixture.client.warmUpCalls == 1)
+
+        // 5h 为 100% 且 7d < 100%：无需二次确认直接热身
+        await fixture.client.setQuota(weekly: 62, fiveHour: 100)
+        try await fixture.model.warmAccount(id: id, confirmWeeklyStart: false)
+        await fixture.model.waitForWeeklyUsageRefresh()
+        #expect(await fixture.client.warmUpCalls == 2)
+    }
+
     @Test func movingAnAccountUpdatesTheListAndPersistsItsOrder() async throws {
         let fixture = try ControllerFixture()
         defer { fixture.clean() }
@@ -535,8 +575,13 @@ private actor FixtureClient: AccountClient {
     private var resetFails = false
     private var confirmsConsumption = true
     private(set) var consumeCalls = 0
+    private(set) var warmUpCalls = 0
     private(set) var lastExpectedAccountID: String?
     private var consumeWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    func warmUp(profileHome: URL, prompt: String) async throws {
+        warmUpCalls += 1
+        #expect(!prompt.isEmpty)
+    }
     func failReset() { resetFails = true }
     func doNotConfirmConsumption() { confirmsConsumption = false }
     func waitForConsumeCalls(atLeast count: Int) async {
