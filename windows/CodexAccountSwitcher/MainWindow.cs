@@ -22,6 +22,7 @@ public sealed class MainWindow : Window
     private readonly Func<DateTimeOffset> clock;
     private readonly DispatcherTimer stalenessTimer;
     private readonly List<ComboBox> activeComboBoxes = [];
+    private TextBox? refreshIntervalBox;
     private ScrollViewer? scrollViewer;
     private string page = "accounts";
     private string warmReturnPage = "accounts";
@@ -91,7 +92,7 @@ public sealed class MainWindow : Window
     private void OnExternalChanged()
     {
         if (page == "note") return;
-        if (!IsVisible || isDragging || activeComboBoxes.Any(box => box.IsDropDownOpen)) {
+        if (!IsVisible || isDragging || activeComboBoxes.Any(box => box.IsDropDownOpen) || refreshIntervalBox?.IsKeyboardFocusWithin == true) {
             pendingBackgroundRender = true;
             return;
         }
@@ -107,7 +108,7 @@ public sealed class MainWindow : Window
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
-        RefreshUsage();
+        if (State.Settings.UsageRefreshIntervalMinutes > 0) RefreshUsage();
     }
     internal void RefreshUsage() => _ = Run("refresh");
     public void Navigate(string destination) { page = destination; target = null; localError = null; Render(preserveScroll: false); }
@@ -142,6 +143,7 @@ public sealed class MainWindow : Window
         pendingBackgroundRender = false;
         var previousOffset = preserveScroll ? scrollViewer?.VerticalOffset ?? 0 : 0;
         activeComboBoxes.Clear();
+        refreshIntervalBox = null;
         var body = new StackPanel();
         if (State.Error != null || localError != null) {
             var message = Text(localError ?? State.Error!, 11, muted: true); message.TextWrapping = TextWrapping.Wrap;
@@ -423,17 +425,26 @@ public sealed class MainWindow : Window
             var button = new Button { Content = grid, Style = (Style)FindResource("AccountRow"), Background = active ? B("Selected") : Brushes.Transparent, IsEnabled = !IsBusy };
             AutomationProperties.SetName(button, title);
             button.Click += (_, _) => { if (!active) { target = row; page = "switch"; Render(); } };
-            if (!row.Profile.IsAntigravity && !row.WorkspaceReverted) {
+            if (!row.WorkspaceReverted) {
                 var isWarming = State.IsWarming(row.Profile.Id);
+                var isRefreshing = State.IsRefreshing(row.Profile.Id);
                 var menu = new ContextMenu();
-                if (!active) {
-                    var switchItem = new MenuItem { Header = T("switch"), IsEnabled = !State.HasWarmingAccounts };
-                    switchItem.Click += (_, _) => { target = row; page = "switch"; Render(); };
-                    menu.Items.Add(switchItem);
+                if (!row.Profile.IsAntigravity) {
+                    if (!active) {
+                        var switchItem = new MenuItem { Header = T("switch"), IsEnabled = !State.HasWarmingAccounts };
+                        switchItem.Click += (_, _) => { target = row; page = "switch"; Render(); };
+                        menu.Items.Add(switchItem);
+                    }
+                    var warmItem = new MenuItem { Header = T(isWarming ? "warm_in_progress" : "warm_account"), IsEnabled = !isWarming };
+                    warmItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "warm"; Render(); };
+                    menu.Items.Add(warmItem);
                 }
-                var warmItem = new MenuItem { Header = T(isWarming ? "warm_in_progress" : "warm_account"), IsEnabled = !isWarming };
-                warmItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "warm"; Render(); };
-                menu.Items.Add(warmItem);
+                var refreshItem = new MenuItem {
+                    Header = T(isRefreshing ? "refresh_in_progress" : "refresh_account"),
+                    IsEnabled = !isRefreshing && !isWarming
+                };
+                refreshItem.Click += (_, _) => _ = Run("refreshAccount", row.Profile.Id);
+                menu.Items.Add(refreshItem);
                 button.ContextMenu = menu;
             }
             var selection = new Border { Width = 3, Height = 24, Background = active ? B("Accent") : Brushes.Transparent,
@@ -661,6 +672,55 @@ public sealed class MainWindow : Window
         var reminderRow = Pair(Text(T("low_usage_reminder")), lowUsage);
         reminderRow.Height = 48;
         settings.Children.Add(reminderRow);
+        var intervalInput = new TextBox {
+            Text = State.Settings.UsageRefreshIntervalMinutes.ToString(CultureInfo.InvariantCulture),
+            Width = 72,
+            MinHeight = 28,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Right,
+            Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(0, 0, 8, 0),
+        };
+        AutomationProperties.SetName(intervalInput, T("usage_refresh_interval"));
+        refreshIntervalBox = intervalInput;
+        async Task ApplyRefreshIntervalAsync() {
+            var raw = intervalInput.Text.Trim();
+            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes) || minutes < 0 || minutes > 1440) {
+                localError = T("usage_refresh_interval_invalid");
+                Keyboard.ClearFocus();
+                Render(preserveScroll: true);
+                return;
+            }
+            localError = null;
+            Keyboard.ClearFocus();
+            try { await client.SetUsageRefreshIntervalMinutesAsync(minutes); }
+            catch (Exception ex) { localError = ex.Message; Render(preserveScroll: true); }
+        }
+        intervalInput.LostKeyboardFocus += (_, _) => {
+            if (pendingBackgroundRender) {
+                pendingBackgroundRender = false;
+                Render(preserveScroll: true);
+            }
+        };
+        intervalInput.KeyDown += (_, e) => {
+            if (e.Key == Key.Enter) {
+                e.Handled = true;
+                _ = ApplyRefreshIntervalAsync();
+            }
+        };
+        var applyIntervalButton = Button(T("usage_refresh_interval_apply"), () => _ = ApplyRefreshIntervalAsync());
+        applyIntervalButton.Margin = new Thickness(0);
+        applyIntervalButton.MinHeight = 28;
+        var intervalControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        intervalControls.Children.Add(intervalInput);
+        intervalControls.Children.Add(applyIntervalButton);
+        var intervalRow = Pair(Text(T("usage_refresh_interval")), intervalControls);
+        intervalRow.Height = 48;
+        settings.Children.Add(intervalRow);
+        var intervalHint = Text(T("usage_refresh_interval_hint"), 10.5, muted: true);
+        intervalHint.TextWrapping = TextWrapping.Wrap;
+        intervalHint.Margin = new Thickness(0, 0, 0, 6);
+        settings.Children.Add(intervalHint);
         var version = Text(T("current_version").Replace("%@", native.Version), 12, muted: true);
         version.Margin = new Thickness(0, 16, 0, 0);
         settings.Children.Add(Rule());

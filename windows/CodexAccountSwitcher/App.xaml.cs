@@ -86,10 +86,20 @@ public partial class App : Application
             trayMenu = new Forms.ContextMenuStrip();
             var openItem = new Forms.ToolStripMenuItem("Codex Account Switcher");
             openItem.Click += (_, _) => { ApplyTheme(); window?.OpenWindow(); };
+            var refreshAllItem = new Forms.ToolStripMenuItem();
+            refreshAllItem.Click += (_, _) => window?.RefreshUsage();
             var quitItem = new Forms.ToolStripMenuItem();
             quitItem.Click += (_, _) => _ = QuitAsync();
-            trayMenu.Items.Add(openItem); trayMenu.Items.Add(new Forms.ToolStripSeparator()); trayMenu.Items.Add(quitItem);
-            trayMenu.Opening += (_, _) => { quitItem.Text = client.State.Text("quit"); quitItem.Enabled = !(window?.IsBusy ?? false) && !(native?.IsInstalling ?? false); };
+            trayMenu.Items.Add(openItem);
+            trayMenu.Items.Add(refreshAllItem);
+            trayMenu.Items.Add(new Forms.ToolStripSeparator());
+            trayMenu.Items.Add(quitItem);
+            trayMenu.Opening += (_, _) => {
+                refreshAllItem.Text = client.State.Text("refresh_all_accounts");
+                refreshAllItem.Enabled = !(window?.IsBusy ?? false) && !client.State.HasWarmingAccounts && !client.State.HasRefreshingAccounts;
+                quitItem.Text = client.State.Text("quit");
+                quitItem.Enabled = !(window?.IsBusy ?? false) && !(native?.IsInstalling ?? false);
+            };
             tray.ContextMenuStrip = trayMenu;
             tray.MouseClick += (_, args) => {
                 if (args.Button == Forms.MouseButtons.Left) { ApplyTheme(); window?.OpenWindow(); }
@@ -245,7 +255,9 @@ public partial class App : Application
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode != PowerModes.Resume || Dispatcher.HasShutdownStarted) return;
-        Dispatcher.BeginInvoke(new Action(() => { if (!exiting) window?.RefreshUsage(); }));
+        Dispatcher.BeginInvoke(new Action(() => {
+            if (!exiting && client.State.Settings.UsageRefreshIntervalMinutes > 0) window?.RefreshUsage();
+        }));
     }
     private static bool IsDark() {
         using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");

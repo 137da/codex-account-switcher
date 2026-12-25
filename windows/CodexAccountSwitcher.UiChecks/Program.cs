@@ -629,6 +629,11 @@ internal static class Program
             Commands.Add("lowUsageThreshold:" + threshold);
             return Task.CompletedTask;
         }
+        public Task SetUsageRefreshIntervalMinutesAsync(int minutes)
+        {
+            Commands.Add("usageRefreshInterval:" + minutes);
+            return Task.CompletedTask;
+        }
         public Task SetAccountNoteAsync(Guid accountID, string note)
         {
             var normalized = string.IsNullOrWhiteSpace(note) ? null : note.Trim();

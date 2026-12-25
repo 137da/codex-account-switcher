@@ -23,6 +23,7 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
         [property: JsonPropertyName("provider")] string? Provider = null,
         [property: JsonPropertyName("note")] string? Note = null,
         [property: JsonPropertyName("lowUsageThreshold")] int? LowUsageThreshold = null,
+        [property: JsonPropertyName("usageRefreshIntervalMinutes")] int? UsageRefreshIntervalMinutes = null,
         [property: JsonPropertyName("value")] bool? Value = null,
         [property: JsonPropertyName("language")] string? Language = null,
         [property: JsonPropertyName("error")] string? Error = null);
@@ -72,6 +73,9 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
 
     public Task SetLowUsageThresholdAsync(int? threshold)
         => SendAsync(id => new HostCommand(id, "lowUsageThreshold", LowUsageThreshold: threshold));
+
+    public Task SetUsageRefreshIntervalMinutesAsync(int minutes)
+        => SendAsync(id => new HostCommand(id, "usageRefreshInterval", UsageRefreshIntervalMinutes: minutes));
 
     private async Task SendAsync(Func<int, HostCommand> buildCommand)
     {

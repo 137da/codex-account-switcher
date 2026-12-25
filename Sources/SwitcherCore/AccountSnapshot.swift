@@ -23,6 +23,7 @@ public struct AccountSnapshot: Encodable, Sendable {
     public let isAddingAccount: Bool
     public let addingProvider: AccountProvider?
     public let warmingAccountIDs: [UUID]
+    public let refreshingAccountIDs: [UUID]
     public let activeIdentityConfirmed: Bool
     public let antigravityActiveIdentityConfirmed: Bool
     public let error: String?
@@ -43,7 +44,11 @@ extension AccountController {
                     usage: usageState?.displayedUsage,
                     usageError: usageState?.presentationError,
                     usageStatus: usageState?.presentationStatus ?? "idle",
-                    subscriptionView: SubscriptionPresentation(state: subState, historical: historical),
+                    subscriptionView: SubscriptionPresentation(
+                        state: subState,
+                        historical: historical,
+                        stalenessInterval: settings.subscriptionStalenessInterval
+                    ),
                     workspaceReverted: revertedWorkspaceAccountIDs.contains(account.id)
                 )
             },
@@ -56,6 +61,7 @@ extension AccountController {
             isAddingAccount: isAddingAccount,
             addingProvider: addingProvider,
             warmingAccountIDs: Array(warmingAccountIDs).sorted { $0.uuidString < $1.uuidString },
+            refreshingAccountIDs: Array(refreshingAccountIDs).sorted { $0.uuidString < $1.uuidString },
             activeIdentityConfirmed: activeIdentityConfirmed,
             antigravityActiveIdentityConfirmed: antigravityActiveIdentityConfirmed,
             error: visibleError.map { $0.messageKey.map(text) ?? $0.message },

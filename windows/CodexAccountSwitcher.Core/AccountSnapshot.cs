@@ -124,7 +124,8 @@ public sealed record AccountRow(
 }
 
 public sealed record Preferences(string Language = "system", bool ShowsMenuBarPercentage = true, bool ShowsFiveHourUsage = false,
-    string StatusBarUsageWindow = "fiveHour", bool AutoResetEnabled = false, int? LowUsageThreshold = null);
+    string StatusBarUsageWindow = "fiveHour", bool AutoResetEnabled = false, int? LowUsageThreshold = null,
+    int UsageRefreshIntervalMinutes = 5);
 public sealed record AccountSnapshot(
     AccountRow[] Accounts,
     Guid? ActiveAccountID,
@@ -139,11 +140,14 @@ public sealed record AccountSnapshot(
     Guid? ActiveAntigravityAccountID = null,
     bool AntigravityActiveIdentityConfirmed = true,
     string? AddingProvider = null,
-    Guid[]? WarmingAccountIDs = null)
+    Guid[]? WarmingAccountIDs = null,
+    Guid[]? RefreshingAccountIDs = null)
 {
     public static AccountSnapshot Empty { get; } = new([], null, new(), false, false, true, null, []);
     public bool IsWarming(Guid accountID) => WarmingAccountIDs?.Contains(accountID) == true;
     public bool HasWarmingAccounts => WarmingAccountIDs is { Length: > 0 };
+    public bool IsRefreshing(Guid accountID) => RefreshingAccountIDs?.Contains(accountID) == true;
+    public bool HasRefreshingAccounts => RefreshingAccountIDs is { Length: > 0 };
     public bool IsActive(Profile profile) => profile.IsAntigravity
         ? profile.Id == ActiveAntigravityAccountID
         : profile.Id == ActiveAccountID;
@@ -157,6 +161,7 @@ public interface IAccountClient
     event Action? Changed;
     Task SetAccountNoteAsync(Guid accountID, string note);
     Task SetLowUsageThresholdAsync(int? threshold);
+    Task SetUsageRefreshIntervalMinutesAsync(int minutes);
     Task CommandAsync(string command, Guid? accountID = null, bool? value = null, string? language = null,
         Guid? targetAccountID = null, string? provider = null);
 }

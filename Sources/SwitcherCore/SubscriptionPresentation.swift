@@ -41,7 +41,11 @@ public struct SubscriptionPresentation: Encodable, Equatable, Sendable {
     public let historicalActiveUntil: Date?
     public let historicalLastChecked: Date?
 
-    public init(state: LiveSubscriptionState, historical: SubscriptionSnapshot?) {
+    public init(
+        state: LiveSubscriptionState,
+        historical: SubscriptionSnapshot?,
+        stalenessInterval: TimeInterval? = Self.stalenessInterval
+    ) {
         if let live = state.displayedSubscription {
             if live.planType.lowercased() == "free" {
                 primary = .free
@@ -56,7 +60,7 @@ public struct SubscriptionPresentation: Encodable, Equatable, Sendable {
             planType = live.planType
             isActive = live.isActive
             fetchedAt = live.fetchedAt
-            staleAfter = live.fetchedAt.addingTimeInterval(Self.stalenessInterval)
+            staleAfter = stalenessInterval.map { live.fetchedAt.addingTimeInterval($0) }
             autoRenew = TriState(live.willRenew)
             paymentDelinquent = TriState(live.isDelinquent)
         } else {

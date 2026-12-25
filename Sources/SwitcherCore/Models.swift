@@ -199,8 +199,19 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoResetEnabled: Bool
     public var popoverAccountRows: PopoverAccountRows
     public var lowUsageThreshold: Int?
+    public var usageRefreshIntervalMinutes: Int
 
     public static let lowUsageThresholdRange = 1...99
+    public static let defaultUsageRefreshIntervalMinutes = 5
+    public static let usageRefreshIntervalMinutesRange = 0...1440
+
+    public var subscriptionStalenessInterval: TimeInterval? {
+        guard usageRefreshIntervalMinutes > 0 else { return nil }
+        return max(
+            SubscriptionPresentation.stalenessInterval,
+            TimeInterval(usageRefreshIntervalMinutes) * 120
+        )
+    }
 
     public static let `default` = AppSettings(
         language: .system,
@@ -216,7 +227,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         statusBarUsageWindow: StatusBarUsageWindow = .fiveHour,
         autoResetEnabled: Bool = false,
         popoverAccountRows: PopoverAccountRows = .three,
-        lowUsageThreshold: Int? = nil
+        lowUsageThreshold: Int? = nil,
+        usageRefreshIntervalMinutes: Int = defaultUsageRefreshIntervalMinutes
     ) {
         self.language = language
         self.showsMenuBarPercentage = showsMenuBarPercentage
@@ -225,6 +237,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.autoResetEnabled = autoResetEnabled
         self.popoverAccountRows = popoverAccountRows
         self.lowUsageThreshold = lowUsageThreshold
+        self.usageRefreshIntervalMinutes = usageRefreshIntervalMinutes
     }
 
     public init(from decoder: any Decoder) throws {
@@ -255,6 +268,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
                 forKey: .lowUsageThreshold,
                 in: container,
                 debugDescription: "Low usage reminder threshold must be between 1 and 99."
+            )
+        }
+        usageRefreshIntervalMinutes = try container.decodeIfPresent(
+            Int.self,
+            forKey: .usageRefreshIntervalMinutes
+        ) ?? Self.defaultUsageRefreshIntervalMinutes
+        if !Self.usageRefreshIntervalMinutesRange.contains(usageRefreshIntervalMinutes) {
+            throw DecodingError.dataCorruptedError(
+                forKey: .usageRefreshIntervalMinutes,
+                in: container,
+                debugDescription: "Auto-refresh interval must be between 0 and 1440 minutes."
             )
         }
     }
@@ -441,6 +465,7 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
     case cannotRemoveActiveAccount
     case accountOperationInProgress
     case invalidUsageThreshold
+    case invalidUsageRefreshInterval
     case workspaceRevertedProfile
     case workspaceSwitchedLogin
 
@@ -464,6 +489,8 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
             "Wait for the current account operation to finish."
         case .invalidUsageThreshold:
             "The low usage reminder requires a threshold from 1% to 99%."
+        case .invalidUsageRefreshInterval:
+            "Auto-refresh interval must be between 0 and 1440 minutes."
         case .workspaceRevertedProfile:
             "This account's saved login has fallen back to a different workspace than its own, so its usage would be wrong. This happens when a Codex version without workspace routing renews a login that was switched to this workspace. Switch to the account it shares a sign-in with, then choose this workspace again in Codex's workspace menu; Switcher saves it automatically."
         case .workspaceSwitchedLogin:

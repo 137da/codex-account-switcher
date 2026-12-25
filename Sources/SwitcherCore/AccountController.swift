@@ -59,6 +59,10 @@ open class AccountController {
         willSet { if newValue != warmingAccountIDs { prepareForMutation() } }
         didSet { if warmingAccountIDs != oldValue { finishMutation() } }
     }
+    public private(set) var refreshingAccountIDs: Set<UUID> = [] {
+        willSet { if newValue != refreshingAccountIDs { prepareForMutation() } }
+        didSet { if refreshingAccountIDs != oldValue { finishMutation() } }
+    }
     public var visibleError: OperationError? {
         willSet { if newValue != visibleError { prepareForMutation() } }
         didSet { if visibleError != oldValue { finishMutation() } }
@@ -87,10 +91,12 @@ open class AccountController {
     private var hasStarted = false
     private var startTask: Task<Void, Never>?
     private var usageRefreshTask: Task<Void, Never>?
+    private var singleUsageRefreshTasks: [UUID: Task<Void, Never>] = [:]
     private var subscriptionRefreshTask: Task<Void, Never>?
     private var usageTeardownTask: Task<Void, Never>?
     private var backgroundPollTask: Task<Void, Never>?
     private var backgroundPollGeneration = UUID()
+    private var explicitBackgroundPollInterval: Duration?
     private var isBackgroundUsageRefreshEnabled = false
     private var addAccountTask: Task<Void, Never>?
     private var settingsSaveTail: Task<Void, Never>?
@@ -265,7 +271,7 @@ open class AccountController {
     }
 
     public func refreshWeeklyUsage() {
-        guard !isMutating, usageRefreshTask == nil, warmingAccountIDs.isEmpty else { return }
+        guard !isMutating, usageRefreshTask == nil, refreshingAccountIDs.isEmpty, warmingAccountIDs.isEmpty else { return }
         hasPendingResetCheck = false
         let teardown = usageTeardownTask
         usageRefreshTask = Task { [weak self] in
@@ -279,8 +285,31 @@ open class AccountController {
         }
     }
 
+    public func refreshAccount(id: UUID) {
+        guard !isMutating,
+              usageRefreshTask == nil,
+              !refreshingAccountIDs.contains(id),
+              !warmingAccountIDs.contains(id),
+              accounts.contains(where: { $0.id == id }) else { return }
+        let teardown = usageTeardownTask
+        refreshingAccountIDs.insert(id)
+        singleUsageRefreshTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.singleUsageRefreshTasks[id] = nil
+                self.refreshingAccountIDs.remove(id)
+            }
+            await teardown?.value
+            guard !Task.isCancelled else { return }
+            await self.performWeeklyUsageRefresh(targetAccountIDs: [id])
+        }
+    }
+
     public func waitForWeeklyUsageRefresh() async {
         await usageRefreshTask?.value
+        for task in singleUsageRefreshTasks.values {
+            await task.value
+        }
         await subscriptionRefreshTask?.value
         await usageTeardownTask?.value
     }
@@ -292,15 +321,29 @@ open class AccountController {
         )
     }
 
-    public func startBackgroundUsageRefresh(every interval: Duration = .seconds(300)) async {
+    private var resolvedBackgroundPollInterval: Duration? {
+        if let explicitBackgroundPollInterval { return explicitBackgroundPollInterval }
+        let minutes = settings.usageRefreshIntervalMinutes
+        guard minutes > 0 else { return nil }
+        return .seconds(minutes * 60)
+    }
+
+    public func startBackgroundUsageRefresh(every interval: Duration? = nil) async {
         let generation = UUID()
         backgroundPollGeneration = generation
+        explicitBackgroundPollInterval = interval
         isBackgroundUsageRefreshEnabled = true
         backgroundPollTask?.cancel()
         backgroundPollTask = nil
         await start()
         guard !Task.isCancelled, isBackgroundUsageRefreshEnabled, backgroundPollGeneration == generation else { return }
+        guard let pollInterval = resolvedBackgroundPollInterval else { return }
         refreshWeeklyUsage()
+        scheduleBackgroundPollLoop(generation: generation, interval: pollInterval)
+    }
+
+    private func scheduleBackgroundPollLoop(generation: UUID, interval: Duration) {
+        backgroundPollTask?.cancel()
         backgroundPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -326,6 +369,8 @@ open class AccountController {
         resetExpiryTask = nil
         subscriptionRefreshTask?.cancel()
         let usage = usageRefreshTask
+        let singleTasks = Array(singleUsageRefreshTasks.values)
+        for task in singleTasks { task.cancel() }
         let subscription = subscriptionRefreshTask
         let previous = usageTeardownTask
         usage?.cancel()
@@ -333,18 +378,21 @@ open class AccountController {
             await previous?.value
             await subscription?.value
             await usage?.value
+            for task in singleTasks { await task.value }
             do { try await codex.stopUsageSessions() }
             catch { self?.reportError(error) }
         }
     }
 
-    private func performWeeklyUsageRefresh() async {
+    private func performWeeklyUsageRefresh(targetAccountIDs: Set<UUID>? = nil) async {
         guard !Task.isCancelled else { return }
+        let isSingleTarget = targetAccountIDs != nil
+        let targetCodexAccounts = codexAccounts.filter { targetAccountIDs?.contains($0.id) ?? true }
         do {
             try await syncActiveIdentity()
         } catch {
             reportError(error)
-            for account in codexAccounts {
+            for account in targetCodexAccounts {
                 await observeResetExpiry(profile: account, usage: nil, error: error.localizedDescription)
             }
             return
@@ -353,12 +401,22 @@ open class AccountController {
         if subscriptionClient == nil {
             await refreshSubscriptionSnapshots()
         }
-        let currentAccounts = accounts
+        let currentAccounts = accounts.filter { targetAccountIDs?.contains($0.id) ?? true }
+        guard !currentAccounts.isEmpty else { return }
         let homes = await store.profileHomes(for: currentAccounts.map(\.id))
         // Polling a reverted login would report another workspace's usage, and renewing it
         // could rotate the refresh token it shares with a different saved account.
-        let revertedIDs = await store.revertedWorkspaceProfileIDs(for: codexAccounts)
-        if revertedIDs != revertedWorkspaceAccountIDs { revertedWorkspaceAccountIDs = revertedIDs }
+        let revertedIDs = await store.revertedWorkspaceProfileIDs(for: targetCodexAccounts)
+        if isSingleTarget {
+            var updatedReverted = revertedWorkspaceAccountIDs
+            for account in targetCodexAccounts {
+                if revertedIDs.contains(account.id) { updatedReverted.insert(account.id) }
+                else { updatedReverted.remove(account.id) }
+            }
+            if updatedReverted != revertedWorkspaceAccountIDs { revertedWorkspaceAccountIDs = updatedReverted }
+        } else if revertedIDs != revertedWorkspaceAccountIDs {
+            revertedWorkspaceAccountIDs = revertedIDs
+        }
         if !revertedIDs.isEmpty {
             let message = AccountStoreError.workspaceRevertedProfile.localizedDescription
             var updated = usageStates
@@ -454,10 +512,14 @@ open class AccountController {
             catch { reportError(error) }
         }
         guard !Task.isCancelled, let subscriptionClient else { return }
-        subscriptionRefreshTask = Task { [weak self] in
-            guard let self else { return }
-            await self.refreshLiveSubscriptions(using: subscriptionClient)
-            self.subscriptionRefreshTask = nil
+        if isSingleTarget {
+            await self.refreshLiveSubscriptions(using: subscriptionClient, targetAccountIDs: targetAccountIDs)
+        } else {
+            subscriptionRefreshTask = Task { [weak self] in
+                guard let self else { return }
+                await self.refreshLiveSubscriptions(using: subscriptionClient)
+                self.subscriptionRefreshTask = nil
+            }
         }
     }
 
@@ -468,9 +530,14 @@ open class AccountController {
         case failed(AccountProfile, any Error)
     }
 
-    private func refreshLiveSubscriptions(using client: any SubscriptionClient) async {
+    private func refreshLiveSubscriptions(
+        using client: any SubscriptionClient,
+        targetAccountIDs: Set<UUID>? = nil
+    ) async {
         // Renewing a reverted login would force a refresh of a shared token.
-        let currentAccounts = codexAccounts.filter { !revertedWorkspaceAccountIDs.contains($0.id) }
+        let currentAccounts = codexAccounts.filter {
+            !revertedWorkspaceAccountIDs.contains($0.id) && (targetAccountIDs?.contains($0.id) ?? true)
+        }
         guard !currentAccounts.isEmpty, !Task.isCancelled else { return }
         let useParsed = client is LiveSubscriptionClient
         let (prepared, snapshots) = await store.prepareSubscriptionCredentials(
@@ -882,6 +949,26 @@ open class AccountController {
             throw AccountStoreError.invalidUsageThreshold
         }
         try await enqueueThrowingSettingsUpdate { $0.lowUsageThreshold = threshold }
+    }
+
+    public func setUsageRefreshIntervalMinutes(_ minutes: Int) async throws {
+        guard AppSettings.usageRefreshIntervalMinutesRange.contains(minutes) else {
+            throw AccountStoreError.invalidUsageRefreshInterval
+        }
+        let previousMinutes = settings.usageRefreshIntervalMinutes
+        try await enqueueThrowingSettingsUpdate({ $0.usageRefreshIntervalMinutes = minutes }) { [weak self] updated in
+            guard let self, self.isBackgroundUsageRefreshEnabled, self.explicitBackgroundPollInterval == nil else { return }
+            let generation = UUID()
+            self.backgroundPollGeneration = generation
+            self.backgroundPollTask?.cancel()
+            self.backgroundPollTask = nil
+            if let pollInterval = self.resolvedBackgroundPollInterval {
+                if previousMinutes == 0 && updated.usageRefreshIntervalMinutes > 0 {
+                    self.refreshWeeklyUsage()
+                }
+                self.scheduleBackgroundPollLoop(generation: generation, interval: pollInterval)
+            }
+        }
     }
 
     public func setAutoResetEnabled(_ enabled: Bool) async {

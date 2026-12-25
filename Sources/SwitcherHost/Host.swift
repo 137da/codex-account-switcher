@@ -9,6 +9,7 @@ private struct Request: Decodable, Sendable {
     var provider: String?
     var note: String?
     var lowUsageThreshold: Int?
+    var usageRefreshIntervalMinutes: Int?
     var value: Bool?
     var language: String?
     var error: String?
@@ -151,6 +152,9 @@ final class Host {
         guard let model = controller else { throw HostError.message("Initialize the host first.") }
         switch request.command {
         case "refresh": model.refreshWeeklyUsage()
+        case "refreshAccount":
+            guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
+            model.refreshAccount(id: id)
         case "add":
             let provider: AccountProvider
             if let raw = request.provider {
@@ -204,6 +208,11 @@ final class Host {
             await model.setStatusBarUsageWindow(window)
         case "lowUsageThreshold":
             try await model.setLowUsageThreshold(request.lowUsageThreshold)
+        case "usageRefreshInterval":
+            guard let minutes = request.usageRefreshIntervalMinutes else {
+                throw HostError.message("Missing refresh interval.")
+            }
+            try await model.setUsageRefreshIntervalMinutes(minutes)
         case "dismissError": model.dismissError()
         default: throw HostError.message("Unknown host command.")
         }
