@@ -23,7 +23,6 @@ public sealed class MainWindow : Window
     private readonly DispatcherTimer stalenessTimer;
     private readonly List<ComboBox> activeComboBoxes = [];
     private TextBox? refreshIntervalBox;
-    private TextBox? scheduleDelayBox;
     private ScrollViewer? scrollViewer;
     private string page = "accounts";
     private string warmReturnPage = "accounts";
@@ -32,6 +31,8 @@ public sealed class MainWindow : Window
     private bool closingForExit;
     private bool isDragging;
     private bool pendingBackgroundRender;
+    private bool isSavingSchedule;
+    private bool focusScheduleDelayOnce;
     public bool IsBusy => client.State.IsMutating;
     public string CurrentPage => page;
     internal string DataPath => dataPath;
@@ -92,10 +93,9 @@ public sealed class MainWindow : Window
 
     private void OnExternalChanged()
     {
-        if (page == "note") return;
+        if (page is "note" or "scheduleWarm" || isSavingSchedule) return;
         if (!IsVisible || isDragging || activeComboBoxes.Any(box => box.IsDropDownOpen)
-            || refreshIntervalBox?.IsKeyboardFocusWithin == true
-            || scheduleDelayBox?.IsKeyboardFocusWithin == true) {
+            || refreshIntervalBox?.IsKeyboardFocusWithin == true) {
             pendingBackgroundRender = true;
             return;
         }
@@ -114,7 +114,15 @@ public sealed class MainWindow : Window
         if (State.Settings.UsageRefreshIntervalMinutes > 0) RefreshUsage();
     }
     internal void RefreshUsage() => _ = Run("refresh");
-    public void Navigate(string destination) { page = destination; target = null; localError = null; Render(preserveScroll: false); }
+    public void Navigate(string destination)
+    {
+        page = destination;
+        target = null;
+        localError = null;
+        isSavingSchedule = false;
+        focusScheduleDelayOnce = false;
+        Render(preserveScroll: false);
+    }
     private async Task Run(string command, Guid? id = null, bool? value = null, string? language = null,
         Guid? targetAccountID = null, string? provider = null)
     {
@@ -147,7 +155,6 @@ public sealed class MainWindow : Window
         var previousOffset = preserveScroll ? scrollViewer?.VerticalOffset ?? 0 : 0;
         activeComboBoxes.Clear();
         refreshIntervalBox = null;
-        scheduleDelayBox = null;
         var body = new StackPanel();
         if (State.Error != null || localError != null) {
             var message = Text(localError ?? State.Error!, 11, muted: true); message.TextWrapping = TextWrapping.Wrap;
@@ -463,7 +470,7 @@ public sealed class MainWindow : Window
                         scheduleItem.ToolTip = T("warm_schedule_no_window");
                         ToolTipService.SetShowOnDisabled(scheduleItem, true);
                     }
-                    scheduleItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "scheduleWarm"; Render(); };
+                    scheduleItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "scheduleWarm"; focusScheduleDelayOnce = true; Render(); };
                     menu.Items.Add(scheduleItem);
                     if (scheduled != null) {
                         var cancelScheduleItem = new MenuItem { Header = T("warm_schedule_cancel") };
@@ -619,7 +626,7 @@ public sealed class MainWindow : Window
         buttons.Children.Add(Button(T("cancel"), () => Navigate(warmReturnPage)));
         var hasActiveWindow = target.Usage?.FiveHourResetsAt is { } windowReset && windowReset > clock();
         if (hasActiveWindow || State.ScheduledWarmUpFor(target.Profile.Id) != null) {
-            var scheduleInstead = Button(T("warm_schedule_switch_action"), () => { page = "scheduleWarm"; Render(); });
+            var scheduleInstead = Button(T("warm_schedule_switch_action"), () => { page = "scheduleWarm"; focusScheduleDelayOnce = true; Render(); });
             scheduleInstead.Margin = new Thickness(8, 0, 0, 0);
             buttons.Children.Add(scheduleInstead);
         }
@@ -674,7 +681,6 @@ public sealed class MainWindow : Window
             Padding = new Thickness(6, 2, 6, 2),
         };
         AutomationProperties.SetName(delayInput, T("warm_schedule_delay_label"));
-        scheduleDelayBox = delayInput;
         var delayRow = Pair(Text(T("warm_schedule_delay_label")), delayInput);
         delayRow.Margin = new Thickness(0, 0, 0, 6);
         content.Children.Add(delayRow);
@@ -708,12 +714,6 @@ public sealed class MainWindow : Window
             preview.Foreground = B("Muted");
         }
         delayInput.TextChanged += (_, _) => UpdatePreview();
-        delayInput.LostKeyboardFocus += (_, _) => {
-            if (pendingBackgroundRender) {
-                pendingBackgroundRender = false;
-                Render(preserveScroll: true);
-            }
-        };
         UpdatePreview();
         content.Children.Add(preview);
 
@@ -751,18 +751,24 @@ public sealed class MainWindow : Window
         }
         buttons.Children.Add(Button(T("cancel"), () => Navigate(returnPage)));
         async Task SaveScheduleAsync() {
+            if (isSavingSchedule) return;
             if (!int.TryParse(delayInput.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins)
                 || mins < 1 || mins > 1440) {
                 localError = T("warm_schedule_invalid_delay");
                 Render(preserveScroll: true);
                 return;
             }
+            var allowWeeklyStart = allowWeekly.IsChecked == true;
+            var repeatAfterReset = modeCombo.SelectedIndex == 1;
             localError = null;
-            Keyboard.ClearFocus();
+            isSavingSchedule = true;
+            content.IsEnabled = false;
             try {
-                await client.ScheduleWarmUpAsync(id, mins, allowWeekly.IsChecked == true, modeCombo.SelectedIndex == 1);
+                await client.ScheduleWarmUpAsync(id, mins, allowWeeklyStart, repeatAfterReset);
+                isSavingSchedule = false;
                 Navigate(returnPage);
             } catch (Exception ex) {
+                isSavingSchedule = false;
                 localError = ex.Message;
                 Render(preserveScroll: true);
             }
@@ -775,7 +781,10 @@ public sealed class MainWindow : Window
         buttons.Children.Add(save);
         content.Children.Add(buttons);
         body.Children.Add(content);
-        if (hasActiveWindow) delayInput.Loaded += (_, _) => { delayInput.Focus(); delayInput.SelectAll(); };
+        if (hasActiveWindow && focusScheduleDelayOnce) {
+            focusScheduleDelayOnce = false;
+            delayInput.Loaded += (_, _) => { delayInput.Focus(); delayInput.SelectAll(); };
+        }
     }
     private void Confirmation(StackPanel body)
     {
@@ -865,21 +874,19 @@ public sealed class MainWindow : Window
             var raw = intervalInput.Text.Trim();
             if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes) || minutes < 0 || minutes > 1440) {
                 localError = T("usage_refresh_interval_invalid");
-                Keyboard.ClearFocus();
                 Render(preserveScroll: true);
                 return;
             }
             localError = null;
-            Keyboard.ClearFocus();
-            try { await client.SetUsageRefreshIntervalMinutesAsync(minutes); }
-            catch (Exception ex) { localError = ex.Message; Render(preserveScroll: true); }
-        }
-        intervalInput.LostKeyboardFocus += (_, _) => {
-            if (pendingBackgroundRender) {
-                pendingBackgroundRender = false;
-                Render(preserveScroll: true);
+            intervalInput.IsEnabled = false;
+            try {
+                await client.SetUsageRefreshIntervalMinutesAsync(minutes);
+                if (page == "settings") Render(preserveScroll: true);
+            } catch (Exception ex) {
+                localError = ex.Message;
+                if (page == "settings") Render(preserveScroll: true);
             }
-        };
+        }
         intervalInput.KeyDown += (_, e) => {
             if (e.Key == Key.Enter) {
                 e.Handled = true;
