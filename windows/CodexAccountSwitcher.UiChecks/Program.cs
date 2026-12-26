@@ -621,7 +621,27 @@ internal static class Program
                 ["warm_action"] = "开始热身",
                 ["warm_already_active"] = "该账号的 5 小时窗口已经在倒计时中，无需热身。",
                 ["warm_in_progress"] = "热身中…",
-                ["warm_banner"] = "正在热身 %@…"
+                ["warm_banner"] = "正在热身 %@…",
+                ["warm_schedule_account"] = "定时热身…",
+                ["warm_schedule_edit"] = "修改定时热身…",
+                ["warm_schedule_cancel"] = "取消定时热身",
+                ["warm_schedule_title"] = "定时热身 %@",
+                ["warm_schedule_delay_label"] = "5h 结束后延迟（分钟）",
+                ["warm_schedule_reset_at"] = "当前 5h 窗口重置时间：%@",
+                ["warm_schedule_preview"] = "预计触发：%@–%@（含 0–60 秒随机抖动）",
+                ["warm_schedule_allow_weekly"] = "若到点时 7 天额度仍为 100%，允许同时启动 7 天窗口",
+                ["warm_schedule_save"] = "确认预约",
+                ["warm_schedule_invalid_delay"] = "请输入 1 到 1440 之间的整数分钟数。",
+                ["warm_schedule_no_window"] = "当前没有运行中的 5 小时倒计时，无法预约定时热身；请直接使用立即热身。",
+                ["warm_schedule_badge"] = "定时热身 %@",
+                ["warm_schedule_badge_repeat"] = "循环热身 %@",
+                ["warm_schedule_tooltip"] = "仅执行一次：将在 5h 结束后延迟 %@ 分钟触发（含随机抖动），仅本次运行期间有效。",
+                ["warm_schedule_tooltip_repeat"] = "循环执行：每次 5h 结束后延迟 %@ 分钟触发（含随机抖动），仅本次运行期间有效。",
+                ["warm_schedule_mode"] = "执行模式",
+                ["warm_schedule_mode_once"] = "仅一次",
+                ["warm_schedule_mode_repeat"] = "循环（每次 5h 结束后继续）",
+                ["warm_schedule_repeat_stopped"] = "未能刷新到下一轮 5 小时重置时间，已自动停止循环热身。",
+                ["warm_schedule_switch_action"] = "改为定时热身…"
             });
         }
         public Task SetLowUsageThresholdAsync(int? threshold)
@@ -632,6 +652,11 @@ internal static class Program
         public Task SetUsageRefreshIntervalMinutesAsync(int minutes)
         {
             Commands.Add("usageRefreshInterval:" + minutes);
+            return Task.CompletedTask;
+        }
+        public Task ScheduleWarmUpAsync(Guid accountID, int delayMinutes, bool confirmWeeklyStart, bool repeatAfterReset)
+        {
+            Commands.Add($"scheduleWarmUp:{accountID}:{delayMinutes}:{confirmWeeklyStart}:{repeatAfterReset}");
             return Task.CompletedTask;
         }
         public Task SetAccountNoteAsync(Guid accountID, string note)

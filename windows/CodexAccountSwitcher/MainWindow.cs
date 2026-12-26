@@ -23,6 +23,7 @@ public sealed class MainWindow : Window
     private readonly DispatcherTimer stalenessTimer;
     private readonly List<ComboBox> activeComboBoxes = [];
     private TextBox? refreshIntervalBox;
+    private TextBox? scheduleDelayBox;
     private ScrollViewer? scrollViewer;
     private string page = "accounts";
     private string warmReturnPage = "accounts";
@@ -77,7 +78,7 @@ public sealed class MainWindow : Window
                 stalenessTimer.Stop();
             }
         };
-        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !IsBusy && page != "accounts") { Navigate(page is "remove" or "note" ? "manage" : page == "warm" ? warmReturnPage : "accounts"); e.Handled = true; } };
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && !IsBusy && page != "accounts") { Navigate(page is "remove" or "note" ? "manage" : page is "warm" or "scheduleWarm" ? warmReturnPage : "accounts"); e.Handled = true; } };
         Closing += (_, e) => {
             if (closingForExit) return;
             e.Cancel = true;
@@ -92,7 +93,9 @@ public sealed class MainWindow : Window
     private void OnExternalChanged()
     {
         if (page == "note") return;
-        if (!IsVisible || isDragging || activeComboBoxes.Any(box => box.IsDropDownOpen) || refreshIntervalBox?.IsKeyboardFocusWithin == true) {
+        if (!IsVisible || isDragging || activeComboBoxes.Any(box => box.IsDropDownOpen)
+            || refreshIntervalBox?.IsKeyboardFocusWithin == true
+            || scheduleDelayBox?.IsKeyboardFocusWithin == true) {
             pendingBackgroundRender = true;
             return;
         }
@@ -144,6 +147,7 @@ public sealed class MainWindow : Window
         var previousOffset = preserveScroll ? scrollViewer?.VerticalOffset ?? 0 : 0;
         activeComboBoxes.Clear();
         refreshIntervalBox = null;
+        scheduleDelayBox = null;
         var body = new StackPanel();
         if (State.Error != null || localError != null) {
             var message = Text(localError ?? State.Error!, 11, muted: true); message.TextWrapping = TextWrapping.Wrap;
@@ -161,16 +165,17 @@ public sealed class MainWindow : Window
             heading.Margin = new Thickness(20, 16, 20, 16); body.Children.Add(heading);
         } else {
             var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(20, 16, 20, 16) };
-            header.Children.Add(Button("", () => Navigate(page is "remove" or "note" ? "manage" : page == "warm" ? warmReturnPage : "accounts"), "\uE72B"));
+            header.Children.Add(Button("", () => Navigate(page is "remove" or "note" ? "manage" : page is "warm" or "scheduleWarm" ? warmReturnPage : "accounts"), "\uE72B"));
             AutomationProperties.SetName(header.Children[0], T("back"));
-            var title = target != null && page is "switch" or "remove" or "warm"
-                ? T(page + "_title").Replace("%@", target.Profile.ConfirmationTitle)
+            var title = target != null && page is "switch" or "remove" or "warm" or "scheduleWarm"
+                ? T(page == "scheduleWarm" ? "warm_schedule_title" : page + "_title").Replace("%@", target.Profile.ConfirmationTitle)
                 : T(page switch { "settings" => "settings", "note" => "edit_account_note", _ => "accounts" });
             var heading = Text(title, 20, bold: true); heading.Margin = new Thickness(12, 0, 0, 0); header.Children.Add(heading);
             body.Children.Add(header);
         }
         if (page is "switch" or "remove") Confirmation(body);
         else if (page == "warm") WarmConfirmation(body);
+        else if (page == "scheduleWarm") ScheduleWarmConfirmation(body);
         else if (page == "settings") Settings(body);
         else if (page == "note" && target is { } edited) EditNote(body, edited.Profile);
         else {
@@ -351,6 +356,16 @@ public sealed class MainWindow : Window
                     accountInfo = Pair(accountInfo, resetCredits);
                 }
                 details.Children.Add(accountInfo);
+                if (State.ScheduledWarmUpFor(row.Profile.Id) is { } scheduledWarm) {
+                    var badgeKey = scheduledWarm.RepeatAfterReset ? "warm_schedule_badge_repeat" : "warm_schedule_badge";
+                    var tooltipKey = scheduledWarm.RepeatAfterReset ? "warm_schedule_tooltip_repeat" : "warm_schedule_tooltip";
+                    var timeText = scheduledWarm.ScheduledAt.ToLocalTime().ToString("HH:mm", CultureInfo.CurrentCulture);
+                    var badge = Text(T(badgeKey).Replace("%@", timeText), 10.5);
+                    badge.Foreground = B("Accent");
+                    badge.Margin = new Thickness(0, 2, 0, 0);
+                    badge.ToolTip = T(tooltipKey).Replace("%@", scheduledWarm.DelayMinutes.ToString(CultureInfo.InvariantCulture));
+                    details.Children.Add(badge);
+                }
             }
         }
         if (row.Profile.LabeledEmail is { } email) {
@@ -438,6 +453,23 @@ public sealed class MainWindow : Window
                     var warmItem = new MenuItem { Header = T(isWarming ? "warm_in_progress" : "warm_account"), IsEnabled = !isWarming };
                     warmItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "warm"; Render(); };
                     menu.Items.Add(warmItem);
+                    var scheduled = State.ScheduledWarmUpFor(row.Profile.Id);
+                    var hasActiveWindow = row.Usage?.FiveHourResetsAt is { } resetTime && resetTime > clock();
+                    var scheduleItem = new MenuItem {
+                        Header = T(scheduled != null ? "warm_schedule_edit" : "warm_schedule_account"),
+                        IsEnabled = hasActiveWindow || scheduled != null
+                    };
+                    if (!scheduleItem.IsEnabled) {
+                        scheduleItem.ToolTip = T("warm_schedule_no_window");
+                        ToolTipService.SetShowOnDisabled(scheduleItem, true);
+                    }
+                    scheduleItem.Click += (_, _) => { warmReturnPage = "accounts"; target = row; page = "scheduleWarm"; Render(); };
+                    menu.Items.Add(scheduleItem);
+                    if (scheduled != null) {
+                        var cancelScheduleItem = new MenuItem { Header = T("warm_schedule_cancel") };
+                        cancelScheduleItem.Click += (_, _) => _ = Run("cancelScheduledWarmUp", row.Profile.Id);
+                        menu.Items.Add(cancelScheduleItem);
+                    }
                 }
                 var refreshItem = new MenuItem {
                     Header = T(isRefreshing ? "refresh_in_progress" : "refresh_account"),
@@ -585,6 +617,12 @@ public sealed class MainWindow : Window
         }
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         buttons.Children.Add(Button(T("cancel"), () => Navigate(warmReturnPage)));
+        var hasActiveWindow = target.Usage?.FiveHourResetsAt is { } windowReset && windowReset > clock();
+        if (hasActiveWindow || State.ScheduledWarmUpFor(target.Profile.Id) != null) {
+            var scheduleInstead = Button(T("warm_schedule_switch_action"), () => { page = "scheduleWarm"; Render(); });
+            scheduleInstead.Margin = new Thickness(8, 0, 0, 0);
+            buttons.Children.Add(scheduleInstead);
+        }
         var id = target.Profile.Id;
         var returnPage = warmReturnPage;
         var confirm = Button(T(isWarming ? "warm_in_progress" : "warm_action"), () => {
@@ -598,6 +636,146 @@ public sealed class MainWindow : Window
         buttons.Children.Add(confirm);
         content.Children.Add(buttons);
         body.Children.Add(content);
+    }
+    private void ScheduleWarmConfirmation(StackPanel body)
+    {
+        if (target == null) return;
+        var row = target;
+        var existing = State.ScheduledWarmUpFor(row.Profile.Id);
+        var content = new StackPanel { Margin = new Thickness(20, 0, 20, 20) };
+        if (row.Profile.LabeledEmail is { } email) {
+            var address = Text(email, 12, muted: true);
+            address.ToolTip = email;
+            address.Margin = new Thickness(0, 0, 0, 8);
+            content.Children.Add(address);
+        }
+        var resetAt = row.Usage?.FiveHourResetsAt;
+        var hasActiveWindow = resetAt is { } futureReset && futureReset > clock();
+        if (!hasActiveWindow) {
+            var warn = Text(T("warm_schedule_no_window"), 12);
+            warn.Foreground = B("Warning");
+            warn.TextWrapping = TextWrapping.Wrap;
+            warn.Margin = new Thickness(0, 0, 0, 12);
+            content.Children.Add(warn);
+        } else {
+            var resetLabel = Text(
+                T("warm_schedule_reset_at").Replace("%@", resetAt!.Value.ToLocalTime().ToString("MMM d HH:mm", CultureInfo.CurrentCulture)),
+                12, muted: true);
+            resetLabel.Margin = new Thickness(0, 0, 0, 10);
+            content.Children.Add(resetLabel);
+        }
+
+        var delayInput = new TextBox {
+            Text = (existing?.DelayMinutes ?? 2).ToString(CultureInfo.InvariantCulture),
+            Width = 72,
+            MinHeight = 28,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Right,
+            Padding = new Thickness(6, 2, 6, 2),
+        };
+        AutomationProperties.SetName(delayInput, T("warm_schedule_delay_label"));
+        scheduleDelayBox = delayInput;
+        var delayRow = Pair(Text(T("warm_schedule_delay_label")), delayInput);
+        delayRow.Margin = new Thickness(0, 0, 0, 6);
+        content.Children.Add(delayRow);
+
+        var preview = Text("", 11, muted: true);
+        preview.TextWrapping = TextWrapping.Wrap;
+        preview.Margin = new Thickness(0, 0, 0, 10);
+        void UpdatePreview() {
+            if (!hasActiveWindow) {
+                preview.Text = "";
+                return;
+            }
+            if (!int.TryParse(delayInput.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins)
+                || mins < 1 || mins > 1440) {
+                preview.Text = T("warm_schedule_invalid_delay");
+                preview.Foreground = B("Warning");
+                return;
+            }
+            var start = resetAt!.Value.AddMinutes(mins).ToLocalTime();
+            var end = start.AddSeconds(60);
+            var template = T("warm_schedule_preview");
+            var firstIdx = template.IndexOf("%@", StringComparison.Ordinal);
+            var secondIdx = firstIdx >= 0 ? template.IndexOf("%@", firstIdx + 2, StringComparison.Ordinal) : -1;
+            preview.Text = firstIdx >= 0 && secondIdx >= 0
+                ? template[..firstIdx]
+                    + start.ToString("HH:mm", CultureInfo.CurrentCulture)
+                    + template[(firstIdx + 2)..secondIdx]
+                    + end.ToString("HH:mm", CultureInfo.CurrentCulture)
+                    + template[(secondIdx + 2)..]
+                : template.Replace("%@", start.ToString("HH:mm", CultureInfo.CurrentCulture));
+            preview.Foreground = B("Muted");
+        }
+        delayInput.TextChanged += (_, _) => UpdatePreview();
+        delayInput.LostKeyboardFocus += (_, _) => {
+            if (pendingBackgroundRender) {
+                pendingBackgroundRender = false;
+                Render(preserveScroll: true);
+            }
+        };
+        UpdatePreview();
+        content.Children.Add(preview);
+
+        var modeCombo = TrackedComboBox(
+            new[] { T("warm_schedule_mode_once"), T("warm_schedule_mode_repeat") },
+            existing?.RepeatAfterReset == true ? 1 : 0);
+        modeCombo.Width = 200;
+        AutomationProperties.SetName(modeCombo, T("warm_schedule_mode"));
+        var modeRow = Pair(Text(T("warm_schedule_mode")), modeCombo);
+        modeRow.Margin = new Thickness(0, 0, 0, 10);
+        content.Children.Add(modeRow);
+
+        var allowWeekly = new CheckBox {
+            IsChecked = existing?.ConfirmWeeklyStart == true,
+            Content = new TextBlock {
+                Text = T("warm_schedule_allow_weekly"),
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            },
+            Margin = new Thickness(0, 0, 0, 14),
+        };
+        AutomationProperties.SetName(allowWeekly, T("warm_schedule_allow_weekly"));
+        content.Children.Add(allowWeekly);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var returnPage = warmReturnPage;
+        var id = row.Profile.Id;
+        if (existing != null) {
+            var cancelExisting = Button(T("warm_schedule_cancel"), () => {
+                Navigate(returnPage);
+                _ = Run("cancelScheduledWarmUp", id);
+            });
+            cancelExisting.Margin = new Thickness(0, 0, 8, 0);
+            buttons.Children.Add(cancelExisting);
+        }
+        buttons.Children.Add(Button(T("cancel"), () => Navigate(returnPage)));
+        async Task SaveScheduleAsync() {
+            if (!int.TryParse(delayInput.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins)
+                || mins < 1 || mins > 1440) {
+                localError = T("warm_schedule_invalid_delay");
+                Render(preserveScroll: true);
+                return;
+            }
+            localError = null;
+            Keyboard.ClearFocus();
+            try {
+                await client.ScheduleWarmUpAsync(id, mins, allowWeekly.IsChecked == true, modeCombo.SelectedIndex == 1);
+                Navigate(returnPage);
+            } catch (Exception ex) {
+                localError = ex.Message;
+                Render(preserveScroll: true);
+            }
+        }
+        var save = Button(T("warm_schedule_save"), () => _ = SaveScheduleAsync());
+        save.IsEnabled &= hasActiveWindow;
+        save.Margin = new Thickness(8, 0, 0, 0);
+        save.BorderBrush = B("Accent");
+        save.IsDefault = hasActiveWindow;
+        buttons.Children.Add(save);
+        content.Children.Add(buttons);
+        body.Children.Add(content);
+        if (hasActiveWindow) delayInput.Loaded += (_, _) => { delayInput.Focus(); delayInput.SelectAll(); };
     }
     private void Confirmation(StackPanel body)
     {

@@ -466,6 +466,7 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
     case accountOperationInProgress
     case invalidUsageThreshold
     case invalidUsageRefreshInterval
+    case invalidWarmUpDelay
     case workspaceRevertedProfile
     case workspaceSwitchedLogin
 
@@ -491,11 +492,40 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
             "The low usage reminder requires a threshold from 1% to 99%."
         case .invalidUsageRefreshInterval:
             "Auto-refresh interval must be between 0 and 1440 minutes."
+        case .invalidWarmUpDelay:
+            "Warm-up delay must be between 1 and 1440 minutes."
         case .workspaceRevertedProfile:
             "This account's saved login has fallen back to a different workspace than its own, so its usage would be wrong. This happens when a Codex version without workspace routing renews a login that was switched to this workspace. Switch to the account it shares a sign-in with, then choose this workspace again in Codex's workspace menu; Switcher saves it automatically."
         case .workspaceSwitchedLogin:
             "Codex switched workspace inside another account's sign-in, but Switcher already has a separate sign-in saved for this workspace. Switcher left both logins untouched instead of overwriting one. Switch Codex back to its original workspace, or remove the saved account for this workspace first."
         }
+    }
+}
+
+/// 内存级单账号定时热身计划（重启后自动清空，不落盘）。
+public struct ScheduledWarmUp: Codable, Equatable, Sendable {
+    public let accountID: UUID
+    public let scheduledAt: Date
+    public let delayMinutes: Int
+    public let confirmWeeklyStart: Bool
+    public let repeatAfterReset: Bool
+
+    public static let defaultDelayMinutes = 2
+    public static let delayMinutesRange = 1...1440
+    public static let maxJitterSeconds = 60
+
+    public init(
+        accountID: UUID,
+        scheduledAt: Date,
+        delayMinutes: Int,
+        confirmWeeklyStart: Bool = false,
+        repeatAfterReset: Bool = false
+    ) {
+        self.accountID = accountID
+        self.scheduledAt = scheduledAt
+        self.delayMinutes = delayMinutes
+        self.confirmWeeklyStart = confirmWeeklyStart
+        self.repeatAfterReset = repeatAfterReset
     }
 }
 

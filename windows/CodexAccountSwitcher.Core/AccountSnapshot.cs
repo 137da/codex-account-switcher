@@ -123,6 +123,13 @@ public sealed record AccountRow(
         : Profile.PreferredTitle;
 }
 
+public sealed record ScheduledWarmUp(
+    Guid AccountID,
+    DateTimeOffset ScheduledAt,
+    int DelayMinutes,
+    bool ConfirmWeeklyStart = false,
+    bool RepeatAfterReset = false);
+
 public sealed record Preferences(string Language = "system", bool ShowsMenuBarPercentage = true, bool ShowsFiveHourUsage = false,
     string StatusBarUsageWindow = "fiveHour", bool AutoResetEnabled = false, int? LowUsageThreshold = null,
     int UsageRefreshIntervalMinutes = 5);
@@ -141,13 +148,16 @@ public sealed record AccountSnapshot(
     bool AntigravityActiveIdentityConfirmed = true,
     string? AddingProvider = null,
     Guid[]? WarmingAccountIDs = null,
-    Guid[]? RefreshingAccountIDs = null)
+    Guid[]? RefreshingAccountIDs = null,
+    ScheduledWarmUp[]? ScheduledWarmUps = null)
 {
     public static AccountSnapshot Empty { get; } = new([], null, new(), false, false, true, null, []);
     public bool IsWarming(Guid accountID) => WarmingAccountIDs?.Contains(accountID) == true;
     public bool HasWarmingAccounts => WarmingAccountIDs is { Length: > 0 };
     public bool IsRefreshing(Guid accountID) => RefreshingAccountIDs?.Contains(accountID) == true;
     public bool HasRefreshingAccounts => RefreshingAccountIDs is { Length: > 0 };
+    public ScheduledWarmUp? ScheduledWarmUpFor(Guid accountID) =>
+        ScheduledWarmUps?.FirstOrDefault(item => item.AccountID == accountID);
     public bool IsActive(Profile profile) => profile.IsAntigravity
         ? profile.Id == ActiveAntigravityAccountID
         : profile.Id == ActiveAccountID;
@@ -162,6 +172,7 @@ public interface IAccountClient
     Task SetAccountNoteAsync(Guid accountID, string note);
     Task SetLowUsageThresholdAsync(int? threshold);
     Task SetUsageRefreshIntervalMinutesAsync(int minutes);
+    Task ScheduleWarmUpAsync(Guid accountID, int delayMinutes, bool confirmWeeklyStart, bool repeatAfterReset);
     Task CommandAsync(string command, Guid? accountID = null, bool? value = null, string? language = null,
         Guid? targetAccountID = null, string? provider = null);
 }

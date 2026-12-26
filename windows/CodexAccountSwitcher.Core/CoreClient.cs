@@ -24,6 +24,8 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
         [property: JsonPropertyName("note")] string? Note = null,
         [property: JsonPropertyName("lowUsageThreshold")] int? LowUsageThreshold = null,
         [property: JsonPropertyName("usageRefreshIntervalMinutes")] int? UsageRefreshIntervalMinutes = null,
+        [property: JsonPropertyName("delayMinutes")] int? DelayMinutes = null,
+        [property: JsonPropertyName("repeatAfterReset")] bool? RepeatAfterReset = null,
         [property: JsonPropertyName("value")] bool? Value = null,
         [property: JsonPropertyName("language")] string? Language = null,
         [property: JsonPropertyName("error")] string? Error = null);
@@ -76,6 +78,15 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
 
     public Task SetUsageRefreshIntervalMinutesAsync(int minutes)
         => SendAsync(id => new HostCommand(id, "usageRefreshInterval", UsageRefreshIntervalMinutes: minutes));
+
+    public Task ScheduleWarmUpAsync(Guid accountID, int delayMinutes, bool confirmWeeklyStart, bool repeatAfterReset)
+        => SendAsync(id => new HostCommand(
+            id,
+            "scheduleWarmUp",
+            AccountID: accountID,
+            DelayMinutes: delayMinutes,
+            RepeatAfterReset: repeatAfterReset,
+            Value: confirmWeeklyStart));
 
     private async Task SendAsync(Func<int, HostCommand> buildCommand)
     {

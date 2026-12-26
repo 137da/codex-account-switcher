@@ -10,6 +10,8 @@ private struct Request: Decodable, Sendable {
     var note: String?
     var lowUsageThreshold: Int?
     var usageRefreshIntervalMinutes: Int?
+    var delayMinutes: Int?
+    var repeatAfterReset: Bool?
     var value: Bool?
     var language: String?
     var error: String?
@@ -174,6 +176,19 @@ final class Host {
         case "warm":
             guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
             try await model.warmAccount(id: id, confirmWeeklyStart: request.value ?? false)
+        case "scheduleWarmUp":
+            guard let id = request.accountID, let delayMinutes = request.delayMinutes else {
+                throw HostError.message("Missing account ID or delay minutes.")
+            }
+            try model.scheduleWarmUp(
+                id: id,
+                delayMinutes: delayMinutes,
+                confirmWeeklyStart: request.value ?? false,
+                repeatAfterReset: request.repeatAfterReset ?? false
+            )
+        case "cancelScheduledWarmUp":
+            guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
+            model.cancelScheduledWarmUp(id: id)
         case "remove":
             guard let id = request.accountID else { throw HostError.message("Missing account ID.") }
             await model.removeAccount(id: id)

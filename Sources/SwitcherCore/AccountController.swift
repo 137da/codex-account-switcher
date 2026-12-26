@@ -63,6 +63,10 @@ open class AccountController {
         willSet { if newValue != refreshingAccountIDs { prepareForMutation() } }
         didSet { if refreshingAccountIDs != oldValue { finishMutation() } }
     }
+    public private(set) var scheduledWarmUps: [UUID: ScheduledWarmUp] = [:] {
+        willSet { if newValue != scheduledWarmUps { prepareForMutation() } }
+        didSet { if scheduledWarmUps != oldValue { finishMutation() } }
+    }
     public var visibleError: OperationError? {
         willSet { if newValue != visibleError { prepareForMutation() } }
         didSet { if visibleError != oldValue { finishMutation() } }
@@ -92,6 +96,7 @@ open class AccountController {
     private var startTask: Task<Void, Never>?
     private var usageRefreshTask: Task<Void, Never>?
     private var singleUsageRefreshTasks: [UUID: Task<Void, Never>] = [:]
+    private var scheduledWarmUpTasks: [UUID: Task<Void, Never>] = [:]
     private var subscriptionRefreshTask: Task<Void, Never>?
     private var usageTeardownTask: Task<Void, Never>?
     private var backgroundPollTask: Task<Void, Never>?
@@ -371,6 +376,10 @@ open class AccountController {
         let usage = usageRefreshTask
         let singleTasks = Array(singleUsageRefreshTasks.values)
         for task in singleTasks { task.cancel() }
+        let warmTasks = Array(scheduledWarmUpTasks.values)
+        for task in warmTasks { task.cancel() }
+        scheduledWarmUpTasks.removeAll()
+        scheduledWarmUps.removeAll()
         let subscription = subscriptionRefreshTask
         let previous = usageTeardownTask
         usage?.cancel()
@@ -882,6 +891,7 @@ open class AccountController {
         defer { isMutating = false; refreshWeeklyUsage() }
         do {
             try await cancelUsageRefresh()
+            cancelScheduledWarmUp(id: id)
             try await syncActiveIdentity()
             let targetProvider = accounts.first(where: { $0.id == id })?.provider ?? .codex
             let home = await store.profileHome(id: id)
@@ -1183,10 +1193,10 @@ open class AccountController {
         usageStates[id] = .loaded(currentUsage)
 
         if let fiveHour = currentUsage.fiveHourRemainingPercent, fiveHour < 100 {
-            throw WarmUpError(message: text("warm_already_active"))
+            throw WarmUpError(code: .alreadyActive, message: text("warm_already_active"))
         }
         if currentUsage.remainingPercent >= 100 && !confirmWeeklyStart {
-            throw WarmUpError(message: text("warm_weekly_confirm_required"))
+            throw WarmUpError(code: .weeklyConfirmRequired, message: text("warm_weekly_confirm_required"))
         }
 
         let prompt = CodexClient.warmUpPrompts.randomElement() ?? "Reply with ok only."
@@ -1199,6 +1209,179 @@ open class AccountController {
         // 热身可能轮换 refresh token，立即同步给共享登录的副本（含当前激活 auth.json）
         await shareRenewedRefreshTokens()
         visibleError = nil
+    }
+
+    /// 预约在当前 5 小时窗口结束并延迟指定分钟后执行热身（内存级，含随机抖动；可选仅一次或循环）。
+    public func scheduleWarmUp(
+        id: UUID,
+        delayMinutes: Int,
+        confirmWeeklyStart: Bool = false,
+        repeatAfterReset: Bool = false
+    ) throws {
+        guard ScheduledWarmUp.delayMinutesRange.contains(delayMinutes) else {
+            throw AccountStoreError.invalidWarmUpDelay
+        }
+        guard let account = accounts.first(where: { $0.id == id }) else {
+            throw AccountStoreError.profileNotFound
+        }
+        guard account.provider == .codex else {
+            throw WarmUpError(message: text("warm_unsupported_provider"))
+        }
+        guard !revertedWorkspaceAccountIDs.contains(id) else {
+            throw AccountStoreError.workspaceRevertedProfile
+        }
+        guard let resetsAt = usageStates[id]?.displayedUsage?.fiveHourResetsAt, resetsAt > Date() else {
+            throw WarmUpError(message: text("warm_schedule_no_window"))
+        }
+
+        enqueueScheduledWarmUp(
+            id: id,
+            resetsAt: resetsAt,
+            delayMinutes: delayMinutes,
+            confirmWeeklyStart: confirmWeeklyStart,
+            repeatAfterReset: repeatAfterReset
+        )
+        visibleError = nil
+    }
+
+    private func enqueueScheduledWarmUp(
+        id: UUID,
+        resetsAt: Date,
+        delayMinutes: Int,
+        confirmWeeklyStart: Bool,
+        repeatAfterReset: Bool
+    ) {
+        // 在用户指定的延迟分钟上追加 0~60 秒随机抖动，避免每次卡在同一秒发请求
+        let jitterSeconds = TimeInterval(Int.random(in: 0...ScheduledWarmUp.maxJitterSeconds))
+        let scheduledAt = resetsAt.addingTimeInterval(TimeInterval(delayMinutes * 60) + jitterSeconds)
+        let plan = ScheduledWarmUp(
+            accountID: id,
+            scheduledAt: scheduledAt,
+            delayMinutes: delayMinutes,
+            confirmWeeklyStart: confirmWeeklyStart,
+            repeatAfterReset: repeatAfterReset
+        )
+
+        scheduledWarmUpTasks.removeValue(forKey: id)?.cancel()
+        scheduledWarmUps[id] = plan
+        scheduledWarmUpTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.executeScheduledWarmUp(id: id, plan: plan)
+        }
+    }
+
+    private func rescheduleNextWarmUpIfPossible(id: UUID, previous: ScheduledWarmUp, minimumResetDate: Date) async {
+        // 等待 warmAccount 后的额度刷新写入新的 5 小时重置时间（最多约 60 秒）
+        for _ in 0..<12 {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard !Task.isCancelled, scheduledWarmUps[id] == previous else { return }
+            if let nextReset = usageStates[id]?.displayedUsage?.fiveHourResetsAt,
+               nextReset > Date(),
+               nextReset > minimumResetDate {
+                enqueueScheduledWarmUp(
+                    id: id,
+                    resetsAt: nextReset,
+                    delayMinutes: previous.delayMinutes,
+                    confirmWeeklyStart: previous.confirmWeeklyStart,
+                    repeatAfterReset: true
+                )
+                return
+            }
+        }
+        // 未获取到下一轮有效 5h 重置时间时安全停止循环，避免盲目重试
+        reportError(WarmUpError(message: text("warm_schedule_repeat_stopped")))
+    }
+
+    public func cancelScheduledWarmUp(id: UUID) {
+        scheduledWarmUpTasks.removeValue(forKey: id)?.cancel()
+        scheduledWarmUps.removeValue(forKey: id)
+    }
+
+    private func executeScheduledWarmUp(id: UUID, plan: ScheduledWarmUp) async {
+        // 使用分片睡眠并重新读取墙上时间，避免系统休眠唤醒后单调时钟延迟触发
+        while !Task.isCancelled {
+            let remaining = plan.scheduledAt.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            let slice = min(remaining, 30)
+            do {
+                try await Task.sleep(for: .seconds(slice))
+            } catch {
+                return
+            }
+            guard scheduledWarmUps[id] == plan else { return }
+        }
+        guard !Task.isCancelled, scheduledWarmUps[id] == plan else { return }
+
+        // 若恰好正在切换/刷新/热身，最多短等待 30 秒避免冲突
+        var waitAttempts = 0
+        while (isMutating || isAddingAccount || warmingAccountIDs.contains(id)) && waitAttempts < 6 {
+            waitAttempts += 1
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch {
+                return
+            }
+            guard scheduledWarmUps[id] == plan else { return }
+        }
+
+        defer {
+            if scheduledWarmUps[id] == plan {
+                scheduledWarmUpTasks[id] = nil
+                scheduledWarmUps[id] = nil
+            }
+        }
+
+        guard !Task.isCancelled,
+              scheduledWarmUps[id] == plan,
+              accounts.contains(where: { $0.id == id }),
+              !revertedWorkspaceAccountIDs.contains(id) else { return }
+
+        // 到点后最多尝试 2 次（服务端刚过重置点或网络抖动时等 60 秒重试 1 次）
+        for attempt in 0..<2 {
+            do {
+                try await warmAccount(id: id, confirmWeeklyStart: plan.confirmWeeklyStart)
+                if plan.repeatAfterReset {
+                    await rescheduleNextWarmUpIfPossible(
+                        id: id,
+                        previous: plan,
+                        minimumResetDate: plan.scheduledAt
+                    )
+                }
+                return
+            } catch let error as WarmUpError where error.code == .weeklyConfirmRequired {
+                reportError(error)
+                return
+            } catch let error as WarmUpError where error.code == .alreadyActive {
+                if attempt == 0 {
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                    guard scheduledWarmUps[id] == plan else { return }
+                    continue
+                }
+                // 重试后 5h 仍在运行（可能已手动使用）：仅一次直接结束，循环模式沿新窗口续排
+                if plan.repeatAfterReset,
+                   let activeReset = usageStates[id]?.displayedUsage?.fiveHourResetsAt,
+                   activeReset > Date() {
+                    enqueueScheduledWarmUp(
+                        id: id,
+                        resetsAt: activeReset,
+                        delayMinutes: plan.delayMinutes,
+                        confirmWeeklyStart: plan.confirmWeeklyStart,
+                        repeatAfterReset: true
+                    )
+                }
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                if attempt == 0 {
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                    guard scheduledWarmUps[id] == plan else { return }
+                    continue
+                }
+                reportError(error)
+                return
+            }
+        }
     }
 
     private func cancelUsageRefresh() async throws {
@@ -1222,6 +1405,9 @@ open class AccountController {
         subscriptionStates = subscriptionStates.filter { validIDs.contains($0.key) }
         subscriptionSnapshots = subscriptionSnapshots.filter { validIDs.contains($0.key) }
         revertedWorkspaceAccountIDs = revertedWorkspaceAccountIDs.intersection(validIDs)
+        for id in Array(scheduledWarmUps.keys) where !validIDs.contains(id) {
+            cancelScheduledWarmUp(id: id)
+        }
     }
 
     private func apply(_ cache: UsageCache) {
@@ -1309,6 +1495,12 @@ private struct AutoResetError: LocalizedError {
 }
 
 private struct WarmUpError: LocalizedError {
+    enum Code {
+        case generic
+        case alreadyActive
+        case weeklyConfirmRequired
+    }
+    var code: Code = .generic
     let message: String
     var errorDescription: String? { message }
 }

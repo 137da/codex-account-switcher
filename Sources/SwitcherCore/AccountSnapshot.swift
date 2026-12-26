@@ -24,6 +24,7 @@ public struct AccountSnapshot: Encodable, Sendable {
     public let addingProvider: AccountProvider?
     public let warmingAccountIDs: [UUID]
     public let refreshingAccountIDs: [UUID]
+    public let scheduledWarmUps: [ScheduledWarmUp]
     public let activeIdentityConfirmed: Bool
     public let antigravityActiveIdentityConfirmed: Bool
     public let error: String?
@@ -62,6 +63,7 @@ extension AccountController {
             addingProvider: addingProvider,
             warmingAccountIDs: Array(warmingAccountIDs).sorted { $0.uuidString < $1.uuidString },
             refreshingAccountIDs: Array(refreshingAccountIDs).sorted { $0.uuidString < $1.uuidString },
+            scheduledWarmUps: scheduledWarmUps.values.sorted { $0.accountID.uuidString < $1.accountID.uuidString },
             activeIdentityConfirmed: activeIdentityConfirmed,
             antigravityActiveIdentityConfirmed: antigravityActiveIdentityConfirmed,
             error: visibleError.map { $0.messageKey.map(text) ?? $0.message },
