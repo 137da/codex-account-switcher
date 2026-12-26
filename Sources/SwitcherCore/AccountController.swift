@@ -100,6 +100,11 @@ open class AccountController {
     private var subscriptionRefreshTask: Task<Void, Never>?
     private var usageTeardownTask: Task<Void, Never>?
     private var backgroundPollTask: Task<Void, Never>?
+    private var localSessionUsageTask: Task<Void, Never>?
+    private var localSessionFingerprint: CodexSessionUsageReader.FileFingerprint?
+    private var localSessionTimestamps: [UUID: Date] = [:]
+    private var lastUsageFetchedAt: [UUID: Date] = [:]
+    private static let localSessionPollInterval: Duration = .seconds(10)
     private var backgroundPollGeneration = UUID()
     private var explicitBackgroundPollInterval: Duration?
     private var isBackgroundUsageRefreshEnabled = false
@@ -342,9 +347,86 @@ open class AccountController {
         backgroundPollTask = nil
         await start()
         guard !Task.isCancelled, isBackgroundUsageRefreshEnabled, backgroundPollGeneration == generation else { return }
+        scheduleLocalSessionUsageLoop(generation: generation)
         guard let pollInterval = resolvedBackgroundPollInterval else { return }
         refreshWeeklyUsage()
         scheduleBackgroundPollLoop(generation: generation, interval: pollInterval)
+    }
+
+    private func scheduleLocalSessionUsageLoop(generation: UUID) {
+        localSessionUsageTask?.cancel()
+        localSessionUsageTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      self.isBackgroundUsageRefreshEnabled,
+                      self.backgroundPollGeneration == generation else { return }
+                await self.syncActiveUsageFromLocalSession()
+                do {
+                    try await Task.sleep(for: Self.localSessionPollInterval)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    /// 零网络读取当前激活 Codex 会话日志尾部 rate_limits，合并保留现有重置券数据。
+    private func syncActiveUsageFromLocalSession() async {
+        guard !isMutating,
+              let activeID = activeAccountID,
+              !revertedWorkspaceAccountIDs.contains(activeID),
+              let account = accounts.first(where: { $0.id == activeID && $0.provider == .codex }),
+              let expectedAccountID = account.accountID,
+              !expectedAccountID.isEmpty else {
+            return
+        }
+        let activeHome = await store.activeCodexHome()
+        let lastFingerprint = localSessionFingerprint
+        let outcome = await Task.detached(priority: .utility) {
+            CodexSessionUsageReader.readLatest(
+                activeCodexHome: activeHome,
+                expectedAccountID: expectedAccountID,
+                lastFingerprint: lastFingerprint
+            )
+        }.value
+
+        guard !Task.isCancelled,
+              !isMutating,
+              activeAccountID == activeID,
+              !revertedWorkspaceAccountIDs.contains(activeID),
+              let currentAccount = accounts.first(where: { $0.id == activeID && $0.provider == .codex }),
+              currentAccount.accountID == expectedAccountID else {
+            return
+        }
+
+        guard case let .updated(fingerprint, reading) = outcome else { return }
+        localSessionFingerprint = fingerprint
+        guard reading.accountID == expectedAccountID else { return }
+        if let lastLocal = localSessionTimestamps[activeID], reading.timestamp <= lastLocal {
+            return
+        }
+        if let lastRPC = lastUsageFetchedAt[activeID], reading.timestamp <= lastRPC.addingTimeInterval(2) {
+            return
+        }
+
+        let previousState = usageStates[activeID]
+        let previous = previousState?.displayedUsage
+        let merged = WeeklyUsage(
+            remainingPercent: reading.usage.remainingPercent,
+            resetsAt: reading.usage.resetsAt,
+            fiveHourRemainingPercent: reading.usage.fiveHourRemainingPercent,
+            fiveHourResetsAt: reading.usage.fiveHourResetsAt,
+            resetCreditsRemaining: previous?.resetCreditsRemaining,
+            resetCredits: previous?.resetCredits,
+            primaryGroupName: previous?.primaryGroupName,
+            secondaryGroups: previous?.secondaryGroups,
+            codexCreditBalance: reading.usage.codexCreditBalance ?? previous?.codexCreditBalance
+        )
+        localSessionTimestamps[activeID] = reading.timestamp
+        if merged != previous || previousState != .loaded(merged) {
+            usageStates[activeID] = .loaded(merged)
+            notifyIfLowUsage(for: currentAccount, previous: previous)
+        }
     }
 
     private func scheduleBackgroundPollLoop(generation: UUID, interval: Duration) {
@@ -370,6 +452,8 @@ open class AccountController {
         hasPendingResetCheck = false
         backgroundPollTask?.cancel()
         backgroundPollTask = nil
+        localSessionUsageTask?.cancel()
+        localSessionUsageTask = nil
         resetExpiryTask?.cancel()
         resetExpiryTask = nil
         subscriptionRefreshTask?.cancel()
@@ -492,13 +576,15 @@ open class AccountController {
                         guard let account = accounts.first(where: { $0.id == id }) else { continue }
                         let previous = usageStates[id]?.displayedUsage
                         usageStates[id] = .loaded(usage)
+                        let fetchedAt = Date()
+                        lastUsageFetchedAt[id] = fetchedAt
                         let finalUsage: WeeklyUsage
                         if account.provider == .codex {
                             finalUsage = await observeResetExpiry(profile: account, usage: usage, error: nil) ?? usage
                         } else {
                             finalUsage = usage
                         }
-                        cacheEntries.append(UsageCacheEntry(profileID: id, usage: finalUsage, fetchedAt: Date()))
+                        cacheEntries.append(UsageCacheEntry(profileID: id, usage: finalUsage, fetchedAt: fetchedAt))
                         notifyIfLowUsage(for: account, previous: previous)
                     case let .failure(id, message):
                         guard let account = accounts.first(where: { $0.id == id }) else { continue }
@@ -762,6 +848,7 @@ open class AccountController {
                 }
             }
             if target.provider == .codex {
+                localSessionFingerprint = nil
                 await refreshSubscriptionSnapshots()
             }
         } catch let error as OperationError {
@@ -1191,6 +1278,7 @@ open class AccountController {
         // 先读取实时额度判断窗口状态，避免重复热身或误启动 7 天窗口
         let currentUsage = try await codex.readWeeklyUsage(profileHome: home, expectedAccountID: target.accountID)
         usageStates[id] = .loaded(currentUsage)
+        lastUsageFetchedAt[id] = Date()
 
         if let fiveHour = currentUsage.fiveHourRemainingPercent, fiveHour < 100 {
             throw WarmUpError(code: .alreadyActive, message: text("warm_already_active"))
@@ -1405,6 +1493,8 @@ open class AccountController {
         subscriptionStates = subscriptionStates.filter { validIDs.contains($0.key) }
         subscriptionSnapshots = subscriptionSnapshots.filter { validIDs.contains($0.key) }
         revertedWorkspaceAccountIDs = revertedWorkspaceAccountIDs.intersection(validIDs)
+        localSessionTimestamps = localSessionTimestamps.filter { validIDs.contains($0.key) }
+        lastUsageFetchedAt = lastUsageFetchedAt.filter { validIDs.contains($0.key) }
         for id in Array(scheduledWarmUps.keys) where !validIDs.contains(id) {
             cancelScheduledWarmUp(id: id)
         }
